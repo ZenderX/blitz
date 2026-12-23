@@ -49,6 +49,7 @@ mod form;
 mod html;
 /// Loading of `<iframe>` elements into sub-documents.
 mod iframe;
+pub mod inline_box;
 /// Integration of taffy and the DOM.
 mod layout;
 mod mutator;
@@ -83,6 +84,8 @@ pub mod util;
 mod accessibility;
 
 pub use crate::layout::replaced::IntrinsicSizes;
+pub use crate::layout::table::StickyRows;
+pub use crate::layout::table_borders::{CollapsedBorders, CollapsedEdge};
 #[cfg(feature = "custom-widget")]
 pub use crate::node::Widget;
 

@@ -1,14 +1,18 @@
 mod background;
 mod border;
+mod border_image;
 mod box_shadow;
 mod clip_path;
 mod column_rule;
 mod form_controls;
+mod inline_background;
 mod mask;
 mod resizer;
+mod table_border;
+mod text_clip;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
@@ -19,16 +23,19 @@ use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::{ISOLATION_ALPHA, LayerManager, blend_mode};
 use crate::sizing::compute_object_fit;
 use crate::text::DrawTextContext;
+use crate::text_overflow::{ShapedEllipses, TextOverflow};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
-use anyrender::{PaintScene, Scene};
+use anyrender::{Filter, PaintScene, Scene};
 use blitz_dom::node::{
     HoistedPaintChild, LayoutFlow, ListItemLayout, ListItemLayoutPosition, Marker, NodeData,
     RasterImageData, SpecialElementData, TextBrush, TextInputData, TextNodeData,
 };
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
+use inline_background::{InlineBoxes, InlineText};
 
 use style::computed_values::mix_blend_mode::T as MixBlendMode;
+use style::computed_values::position::T as Position;
 use style::values::computed::{BorderCornerRadius, ColorOrAuto};
 use style::{
     dom::TElement,
@@ -43,7 +50,7 @@ use style::{
     },
 };
 
-use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
+use kurbo::{self, Affine, BezPath, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use parley::{Cursor, Selection};
 use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::values::generics::color::GenericColor;
@@ -125,6 +132,13 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) layer_manager: LayerManager,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
+    /// Atomic inlines past a `text-overflow` cut, which paint skips.
+    hidden_boxes: RefCell<HashSet<NodeId>>,
+    shaped_ellipses: RefCell<ShapedEllipses>,
+    /// Boxes walked for `background-clip: text` masks so far.
+    mask_visits: Cell<u32>,
+    /// Raster background tiles drawn so far.
+    tiles: Cell<u64>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
 
@@ -178,6 +192,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scrollbar_drag_target: dom.scrollbar_drag_target(),
             layer_manager,
             draw_text_context: RefCell::new(DrawTextContext::default()),
+            hidden_boxes: RefCell::new(HashSet::new()),
+            shaped_ellipses: RefCell::new(ShapedEllipses::new()),
+            mask_visits: Cell::new(0),
+            tiles: Cell::new(0),
             selection_ranges,
             custom_widget_scenes,
             captured,
@@ -332,10 +350,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
 
-        // Hide elements with a visibility style other than visible
-        if styles.get_inherited_box().visibility != StyloVisibility::Visible {
-            return;
-        }
+        // A hidden box paints nothing of its own, but its groups and clips still hold the
+        // descendants which `visibility` shows again
+        let is_visible = styles.get_inherited_box().visibility == StyloVisibility::Visible;
 
         let effects = styles.get_effects();
         let opacity = effects.opacity;
@@ -412,13 +429,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             x: -self.initial_x,
             y: -self.initial_y,
         }) * transform;
-        // Shadows are no part of the scrollable overflow, but a box scrolled out still casts
-        let shadow_extent = crate::text_shadow::extent(&styles, self.scale);
-        let screen_bbox = screen_transform.transform_rect_bbox(
-            overflow
-                .union(border_box)
-                .inflate(shadow_extent, shadow_extent),
-        );
+        // Text strokes and shadows are no part of the scrollable overflow, but still show
+        let text_extent = crate::text_shadow::extent(&styles, self.scale)
+            + crate::glyph_paint::extent(&styles, self.scale);
+        // A border image's outset is ink outside the box, like a text shadow
+        let border_width = insets_from_taffy_rect(border.map(|p| f64::from(p) * self.scale));
+        let image_outset = border_image::outsets(styles.get_border(), border_width, self.scale)
+            .unwrap_or_default();
+        let ink = (overflow.union(border_box) + image_outset).inflate(text_extent, text_extent);
+        let screen_bbox = screen_transform.transform_rect_bbox(ink);
 
         let has_released_box = node
             .stacking_context
@@ -433,11 +452,36 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // Cull elements that fall entirely outside the current clip rectangle. In addition to
         // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
         // also culls elements scrolled out of view inside a clipping/scrolling container.
-        if screen_bbox.x1 < released_clip_rect.x0
-            || screen_bbox.x0 > released_clip_rect.x1
-            || screen_bbox.y1 < released_clip_rect.y0
-            || screen_bbox.y0 > released_clip_rect.y1
-        {
+        let outside = |bbox: Rect| {
+            bbox.x1 < released_clip_rect.x0
+                || bbox.x0 > released_clip_rect.x1
+                || bbox.y1 < released_clip_rect.y0
+                || bbox.y0 > released_clip_rect.y1
+        };
+        // The filter is converted here only for a box which its own ink would cull
+        let filter_reaches_in = || {
+            let size = Size::new(box_size.width * self.scale, box_size.height * self.scale);
+            let current_color = styles.get_inherited_text().color;
+            convert_filters(
+                &effects.filter.0,
+                self.dom,
+                size.to_rect(),
+                self.scale,
+                &current_color,
+            )
+            .is_some_and(|filter| {
+                let mut reached = ink;
+                reached.x0 += filter.reach.x0;
+                reached.y0 += filter.reach.y0;
+                reached.x1 += filter.reach.x1;
+                reached.y1 += filter.reach.y1;
+                if let Some(region) = filter.region {
+                    reached = reached.union(region);
+                }
+                !outside(screen_transform.transform_rect_bbox(reached))
+            })
+        };
+        if outside(screen_bbox) && !filter_reaches_in() {
             return;
         }
 
@@ -480,6 +524,34 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
         clip_path_for_layer.apply_affine(Affine::scale(self.scale));
 
+        // The backdrop is sampled into the rounded border box (filter-effects-2), before
+        // the box paints and outside its blend, isolation and mask groups.
+        let current_color = styles.get_inherited_text().color;
+        let backdrop_filter = convert_filters(
+            &effects.backdrop_filter.0,
+            self.dom,
+            cx.frame.border_box_path().bounding_box(),
+            self.scale,
+            &current_color,
+        );
+        if let Some(backdrop_filter) = backdrop_filter.filter(|_| is_visible) {
+            let element_filter = convert_filters(
+                &effects.filter.0,
+                self.dom,
+                cx.frame.border_box_path().bounding_box(),
+                self.scale,
+                &current_color,
+            );
+            cx.draw_backdrop(
+                scene,
+                &self.layer_manager,
+                has_clip_path.then_some(&clip_path_for_layer),
+                opacity,
+                element_filter.map(|f| Arc::new(f.filter)),
+                Arc::new(backdrop_filter.filter),
+            );
+        }
+
         // A group cannot be left from inside, so one a box is released through opens outside
         // the clips around it, which are re-applied inside it for its other content.
         let released_group_clip = enclosing_clip.filter(|_| {
@@ -514,8 +586,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             pushed
         });
 
-        cx.draw_outline(scene);
-        cx.draw_outset_box_shadow(scene);
+        if is_visible {
+            cx.draw_outline(scene);
+            cx.draw_outset_box_shadow(scene);
+        }
 
         if let Some(released_group_clip) = released_group_clip {
             released_group_clip.step_out(scene);
@@ -539,27 +613,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let unscrolled_transform = cx.transform;
 
                 let border_box = cx.frame.border_box_path().bounding_box();
-                let filter = convert_filters(&effects.filter.0, self.dom, border_box, self.scale);
+                let filter = convert_filters(
+                    &effects.filter.0,
+                    self.dom,
+                    border_box,
+                    self.scale,
+                    &current_color,
+                );
                 let filter_region = filter.as_ref().and_then(|f| f.region);
+                // How far the list reaches past the box: x0 and y0 are at most zero.
+                let filter_expansion_area = filter.as_ref().map_or(Rect::ZERO, |f| f.reach);
                 let filter = filter.map(|f| Arc::new(f.filter));
-                let backdrop_filter =
-                    convert_filters(&effects.backdrop_filter.0, self.dom, border_box, self.scale)
-                        .map(|f| Arc::new(f.filter));
 
-                // Adjust effect layer clip by filter expansion area
-                //
-                // Returns a rectangle centered at the origin representing how much the filter
-                // expands the processing region in each direction. The rect coordinates are:
-                // - x0: negative left expansion
-                // - y0: negative top expansion
-                // - x1: positive right expansion
-                // - y1: positive bottom expansion
-                let filter_expansion_area = filter
-                    .as_ref()
-                    .map(|f| f.expansion_rect())
-                    .unwrap_or(Rect::ZERO);
-
-                let has_effect_layer = has_opacity || filter.is_some() || backdrop_filter.is_some();
+                let has_effect_layer = has_opacity || filter.is_some();
                 // A group never clips its content, so the layer reaches a contained fixed box;
                 // only the box's own overflow, or a referenced filter's region, can stop it.
                 let reaches_contained_fixed_box = has_released_box
@@ -572,8 +638,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 } else {
                     border_box
                 };
-                // The group holds its text's shadows too
-                let mut effect_layer_clip = group_box.inflate(shadow_extent, shadow_extent);
+                // The group holds its text's ink and shadows and its border image's outset too
+                let mut effect_layer_clip = group_box
+                    .union(cx.frame.border_box + image_outset)
+                    .inflate(text_extent, text_extent);
                 effect_layer_clip.x0 += filter_expansion_area.x0;
                 effect_layer_clip.y0 += filter_expansion_area.y0;
                 effect_layer_clip.x1 += filter_expansion_area.x1;
@@ -594,25 +662,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         (cx.transform, effect_layer_clip)
                     };
 
-                // The backdrop sample is the border box whatever the group reaches
-                // (filter-effects-2 step 4), so a widened group samples it in a layer of its
-                // own, before the group's content is drawn over it.
-                let backdrop_filter = if reaches_contained_fixed_box {
-                    self.layer_manager.maybe_with_layer(
-                        scene,
-                        backdrop_filter.is_some(),
-                        opacity,
-                        cx.transform,
-                        &cx.frame.border_box_path(),
-                        None,
-                        backdrop_filter,
-                        |_| {},
-                    );
-                    None
-                } else {
-                    backdrop_filter
-                };
-
                 // Opacity/Filter layer if box has opacity or a filter.
                 // Clipped to border-box as it needs to include the background and borders.
                 self.layer_manager.maybe_with_layer(
@@ -622,7 +671,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     effect_layer_transform,
                     &effect_layer_clip,
                     filter,
-                    backdrop_filter,
+                    None,
                     |scene| {
                         if let Some(released_group_clip) = released_group_clip {
                             released_group_clip.step_back_in(scene);
@@ -640,17 +689,33 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 &region,
                             );
                         }
-                        cx.draw_background(scene);
-                        cx.draw_inset_box_shadow(scene);
-                        // Row backgrounds and collapsed borders are measured from the
-                        // table grid box, which captions move off the box's origin.
-                        let box_transform = cx.transform;
-                        cx.transform = box_transform
-                            * Affine::translate(cx.frame.border_box.origin().to_vec2());
-                        cx.draw_table_row_backgrounds(scene);
-                        cx.draw_table_borders(scene);
-                        cx.transform = box_transform;
-                        cx.draw_border(scene);
+                        // A positioned cell paints after its table's collapsed borders,
+                        // so its background stays inside them
+                        let under_borders = cx.is_collapsed_table_cell()
+                            && (styles.get_box().position != Position::Static
+                                || node.paints_in_group_layer())
+                            && !cx.is_stuck_cell();
+                        if is_visible {
+                            self.layer_manager.maybe_with_layer(
+                                scene,
+                                under_borders,
+                                1.0,
+                                cx.transform,
+                                &cx.frame.padding_box_path(),
+                                None,
+                                None,
+                                |scene| cx.draw_background(scene),
+                            );
+                            cx.draw_inset_box_shadow(scene);
+                            // Row backgrounds are measured from the table grid box, which
+                            // captions move off the box's origin.
+                            let box_transform = cx.transform;
+                            cx.transform = box_transform
+                                * Affine::translate(cx.frame.border_box.origin().to_vec2());
+                            cx.draw_table_row_backgrounds(scene, cx.transform, false);
+                            cx.transform = box_transform;
+                            cx.draw_border(scene);
+                        }
                         cx.stroke_devtools(scene);
 
                         // TODO: allow layers with opacity to be unclipped (overflow: visible)
@@ -658,6 +723,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             &cx.frame.content_box_path()
                         } else {
                             &cx.frame.padding_box_path()
+                        };
+
+                        // A collapsed table's outer edges lie half outside its padding box
+                        let border_box_path;
+                        let clip = if cx.is_collapsed_table() {
+                            border_box_path = cx.frame.border_box_path();
+                            &border_box_path
+                        } else {
+                            clip
                         };
 
                         // Clip layer if box requires clipping. Opacity set to 1.0
@@ -695,42 +769,49 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             enclosing_clip
                         };
 
-                        // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
-                        let content_position = Point {
-                            x: content_position.x - node.scroll_offset().x,
-                            y: content_position.y - node.scroll_offset().y,
-                        };
-
+                        // Now that background has been drawn, offset cx in order to draw our contents scrolled
                         cx.transform = cx.transform.then_translate(Vec2 {
                             x: -node.scroll_offset().x * self.scale,
                             y: -node.scroll_offset().y * self.scale,
                         });
-                        cx.draw_image(scene);
-                        #[cfg(feature = "svg")]
-                        cx.draw_svg(scene);
-                        #[cfg(feature = "custom-widget")]
-                        cx.draw_custom_widget(scene);
-                        cx.draw_sub_document(scene);
-                        cx.draw_input(scene);
-                        cx.draw_select(scene);
-                        cx.draw_text_input_text(scene, content_position);
-                        cx.draw_inline_layout(scene, content_position);
-                        cx.draw_marker(scene, content_position);
-                        cx.draw_column_rules(scene);
+                        if is_visible {
+                            cx.draw_image(scene);
+                            #[cfg(feature = "svg")]
+                            cx.draw_svg(scene);
+                            #[cfg(feature = "custom-widget")]
+                            cx.draw_custom_widget(scene);
+                            cx.draw_sub_document(scene);
+                            cx.draw_input(scene);
+                            cx.draw_select(scene);
+                            cx.draw_text_input_text(scene, content_position);
+                        }
+                        // Skips hidden text itself: a span can be visible in a hidden block
+                        cx.draw_inline_layout(
+                            scene,
+                            content_position,
+                            child_clip_rect,
+                            children_clip,
+                        );
+                        if is_visible {
+                            cx.draw_marker(scene, content_position);
+                            cx.draw_column_rules(scene);
+                        }
                         cx.draw_children(scene, cx.transform, child_clip_rect, children_clip);
                         self.layer_manager.maybe_pop_layer(scene, clip_layer_used);
 
                         // Overlay scrollbars, drawn unscrolled above the
                         // clipped content.
                         #[cfg(feature = "scrollbars")]
-                        {
+                        if is_visible {
                             cx.transform = unscrolled_transform;
                             cx.draw_scrollbars(scene);
                         }
 
                         // The `resize` grip, unscrolled above the content and scrollbars.
                         cx.transform = unscrolled_transform;
-                        cx.draw_resizer(scene);
+                        if is_visible {
+                            cx.draw_resizer(scene);
+                        }
 
                         if let Some(released_group_clip) = released_group_clip {
                             released_group_clip.step_out(scene);
@@ -767,6 +848,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         clip_rect: Rect,
         enclosing_clip: Option<&ContentClip<'_>>,
     ) {
+        if self.hidden_boxes.borrow().contains(&node_id) {
+            return;
+        }
         let node = &self.dom.as_ref().tree()[node_id];
 
         match &node.data {
@@ -898,6 +982,18 @@ impl ContentClip<'_> {
     }
 }
 
+/// What the passes over one inline root's groups share.
+#[derive(Clone, Copy)]
+struct InlinePass<'a, 'c> {
+    text: &'a InlineText<'a>,
+    boxes: &'a InlineBoxes,
+    /// The atomic inlines inside a group, with their innermost one.
+    grouped: &'a [(NodeId, usize)],
+    line_local: crate::text::LineTransform<'a>,
+    clip_rect: Rect,
+    content_clip: Option<&'a ContentClip<'c>>,
+}
+
 /// A context of loaded and hot data to draw the element from
 struct ElementCx<'dom, 'a> {
     context: &'dom BlitzDomPainter<'dom, 'a>,
@@ -939,6 +1035,56 @@ fn mask_cursor(text: &str, mask: &parley::Layout<TextBrush>, cursor: Cursor) -> 
 }
 
 impl ElementCx<'_, '_> {
+    /// The element's `backdrop-filter`, in a layer of its own that nothing else of the
+    /// element widens. The mask cuts the sample inside that layer.
+    fn draw_backdrop(
+        &self,
+        scene: &mut impl PaintScene,
+        layers: &LayerManager,
+        clip_path: Option<&BezPath>,
+        opacity: f32,
+        element_filter: Option<Arc<Filter>>,
+        filter: Arc<Filter>,
+    ) {
+        let is_masked = self.has_css_mask();
+        let alpha = if is_masked {
+            // The mask's `DestIn` must not reach past this layer
+            opacity.min(ISOLATION_ALPHA)
+        } else {
+            opacity
+        };
+        // The element's filter may spread the sample, which stays in the box
+        let border_box = element_filter
+            .is_some()
+            .then(|| self.frame.border_box_path());
+        let outer_clip = clip_path.or(border_box.as_ref());
+        layers.maybe_with_layer(
+            scene,
+            outer_clip.is_some(),
+            1.0,
+            self.transform,
+            outer_clip.unwrap_or(&BezPath::new()),
+            None,
+            None,
+            |scene| {
+                layers.maybe_with_layer(
+                    scene,
+                    true,
+                    alpha,
+                    self.transform,
+                    &self.frame.border_box_path(),
+                    element_filter,
+                    Some(filter),
+                    |scene| {
+                        if is_masked {
+                            self.apply_css_mask(scene);
+                        }
+                    },
+                );
+            },
+        );
+    }
+
     /// Paint overlay scrollbar thumbs for scroll containers: `overflow:
     /// scroll`, or `auto` when the content overflows (never `hidden`/`clip`,
     /// which scroll only programmatically). Thumbs appear on scroll and fade
@@ -1064,7 +1210,13 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn draw_inline_layout(
+        &self,
+        scene: &mut impl PaintScene,
+        pos: Point,
+        clip_rect: Rect,
+        content_clip: Option<&ContentClip<'_>>,
+    ) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
                 .inline_layout_data
@@ -1073,8 +1225,7 @@ impl ElementCx<'_, '_> {
                     panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
                 });
 
-            let mut transform =
-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+            let mut origin = Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
             let first_line = self.node.first_line_styles();
 
@@ -1095,112 +1246,79 @@ impl ElementCx<'_, '_> {
                     * self.scale,
             );
             if flow == LayoutFlow::CombinedText {
-                transform *=
+                origin *=
                     crate::vertical_text::combined_text_transform(&text_layout.layout, content);
             }
-            let line_transform = |line: &parley::Line<'_, TextBrush>| {
+            // From a line to the inline root's border box, and to the scene
+            let line_local = |line: &parley::Line<'_, TextBrush>| {
                 crate::vertical_text::line_transform(flow, content, line)
-                    .map_or(transform, |line_transform| transform * line_transform)
+                    .map_or(origin, |line_transform| origin * line_transform)
             };
+            let line_transform =
+                |line: &parley::Line<'_, TextBrush>| self.transform * line_local(line);
             let vertical_flow = flow.is_vertical().then_some(flow);
 
-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
-            // behind the text and selection highlight.
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                &line_transform,
-                self.node.id,
-                first_line.as_deref(),
-            );
+            // A `background-clip: text` mask holds the text alone: no backgrounds,
+            // selection or shadows
+            let is_mask = self.context.draw_text_context.borrow().is_mask;
 
-            // Render text selection highlight (if any) using cached selection ranges
-            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
-                crate::text::draw_text_selection(
-                    scene,
-                    &text_layout.layout,
-                    &line_transform,
-                    sel_start,
-                    sel_end,
-                );
+            let clamped_line = self.context.dom.line_clamp_ellipsis(text_layout);
+            let overflow = TextOverflow::of(self.context.dom, self.node.id, clamped_line);
+            let overflow = overflow.and_then(|overflow| {
+                let inline_size = if flow.is_vertical() {
+                    content.height
+                } else {
+                    content.width
+                };
+                let shaped = &mut self.context.shaped_ellipses.borrow_mut();
+                overflow.truncate(self.context.dom, text_layout, inline_size as f32, shaped)
+            });
+            if let Some(overflow) = &overflow {
+                let mut hidden = self.context.hidden_boxes.borrow_mut();
+                hidden.extend(&overflow.hidden_boxes);
             }
 
-            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
-
-            // Shadows of all the text, under all of it
-            let local_origin = self.transform.inverse() * transform;
-            crate::text_shadow::draw_text_shadows(
-                scene,
-                self.context.dom,
-                text_layout.layout.lines(),
-                self.transform,
-                self.scale,
-                |shadow, nodes| {
-                    let line_transform = |line: &parley::Line<'_, TextBrush>| {
-                        crate::vertical_text::line_transform(flow, content, line)
-                            .map_or(local_origin, |line_transform| local_origin * line_transform)
-                    };
-                    draw_text_context.only_nodes.extend_from_slice(nodes);
-                    crate::text::stroke_text(
-                        shadow,
-                        text_layout.layout.lines(),
-                        self.context.dom,
-                        &line_transform,
-                        self.scale,
-                        self.node.id,
-                        first_line.as_deref(),
-                        &mut draw_text_context,
-                        vertical_flow,
-                    );
-                    draw_text_context.only_nodes.clear();
-                    crate::text_marks::draw_line_hyphens(
-                        shadow,
-                        text_layout,
-                        self.context.dom,
-                        &line_transform,
-                        self.scale,
-                        nodes,
-                    );
-                    crate::text_marks::draw_emphasis_marks(
-                        shadow,
-                        text_layout,
-                        self.context.dom,
-                        &line_transform,
-                        self.scale,
-                        nodes,
-                    );
-                },
-            );
-
-            // Render text
-            crate::text::stroke_text(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                &line_transform,
-                self.scale,
-                self.node.id,
-                first_line.as_deref(),
-                &mut draw_text_context,
+            let inline_text = InlineText {
+                layout: text_layout,
+                local: &line_local,
+                first_line: first_line.as_deref(),
+                cuts: overflow.as_ref().map(|overflow| &overflow.cuts),
                 vertical_flow,
-            );
-            crate::text_marks::draw_line_hyphens(
-                scene,
-                text_layout,
-                self.context.dom,
-                &line_transform,
-                self.scale,
-                &[],
-            );
-            crate::text_marks::draw_emphasis_marks(
-                scene,
-                text_layout,
-                self.context.dom,
-                &line_transform,
-                self.scale,
-                &[],
-            );
+            };
+            let boxes = if is_mask {
+                InlineBoxes::default()
+            } else {
+                self.inline_boxes(&inline_text)
+            };
+            // A group paints its own atomic inlines, so the children pass skips them
+            let grouped: Vec<(NodeId, usize)> = {
+                let mut hidden = self.context.hidden_boxes.borrow_mut();
+                let mut grouped = boxes.grouped_atomics();
+                grouped.retain(|&(id, _)| hidden.insert(id));
+                grouped.sort_by_key(|&(_, group)| group);
+                grouped
+            };
+            let pass = InlinePass {
+                text: &inline_text,
+                boxes: &boxes,
+                grouped: &grouped,
+                line_local: &line_local,
+                clip_rect,
+                content_clip,
+            };
+            self.draw_inline_pass(scene, &pass, None);
+
+            if let Some(overflow) = &overflow {
+                overflow.draw_ellipses(
+                    scene,
+                    self.context.dom,
+                    text_layout,
+                    &line_transform,
+                    self.transform,
+                    self.scale,
+                    !is_mask,
+                );
+            }
         }
     }
 
@@ -1254,7 +1372,8 @@ impl ElementCx<'_, '_> {
                     dom.layout_control_text(self.node.id, &placeholder)
                 });
 
-            if self.node.is_focussed() {
+            let is_mask = self.context.draw_text_context.borrow().is_mask;
+            if self.node.is_focussed() && !is_mask {
                 let (selection_rects, caret) = match &mask {
                     // Caret and selection keep their code point offsets, measured on the bullets.
                     Some(mask) => {
@@ -1325,32 +1444,34 @@ impl ElementCx<'_, '_> {
     ) {
         let dom = self.context.dom;
         let context = &mut *self.context.draw_text_context.borrow_mut();
-        let local_origin = self.transform.inverse() * transform;
-        crate::text_shadow::draw_text_shadows(
-            scene,
-            dom,
-            layout.lines(),
-            self.transform,
-            self.scale,
-            |shadow, nodes| {
-                context.only_nodes.extend_from_slice(nodes);
-                crate::text::stroke_text(
-                    shadow,
-                    layout.lines(),
-                    dom,
-                    &|_| local_origin,
-                    self.scale,
-                    self.node.id,
-                    None,
-                    context,
-                    None,
-                );
-                context.only_nodes.clear();
-            },
-        );
+        if !context.is_mask {
+            let local_origin = self.transform.inverse() * transform;
+            crate::text_shadow::draw_text_shadows(
+                scene,
+                dom,
+                layout.lines(),
+                self.transform,
+                self.scale,
+                |shadow, nodes| {
+                    context.only_nodes.extend(nodes);
+                    crate::text::stroke_text(
+                        shadow,
+                        layout.lines().enumerate(),
+                        dom,
+                        &|_| local_origin,
+                        self.scale,
+                        self.node.id,
+                        None,
+                        context,
+                        None,
+                    );
+                    context.only_nodes.clear();
+                },
+            );
+        }
         crate::text::stroke_text(
             scene,
-            layout.lines(),
+            layout.lines().enumerate(),
             dom,
             &|_| transform,
             self.scale,
@@ -1400,6 +1521,10 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    fn is_visible(&self) -> bool {
+        self.style.get_inherited_box().visibility == StyloVisibility::Visible
+    }
+
     fn draw_children(
         &self,
         scene: &mut impl PaintScene,
@@ -1421,16 +1546,43 @@ impl ElementCx<'_, '_> {
             }
         }
 
-        // Regular children
+        // Regular children. A cell held out of its place by `position: sticky` covers the
+        // collapsed borders, which stay on the grid, so it waits for them.
+        let sticky = self.moved_table_parts();
+        let stuck = sticky.as_ref().map(|sticky| &sticky.cells);
         if let Some(children) = &*self.node.paint_children.borrow() {
             for child_id in children {
-                self.render_node(
-                    scene,
-                    *child_id,
-                    parent_style_transform,
-                    clip_rect,
-                    content_clip,
-                );
+                if stuck.is_none_or(|cells| !cells.contains(child_id)) {
+                    self.render_node(
+                        scene,
+                        *child_id,
+                        parent_style_transform,
+                        clip_rect,
+                        content_clip,
+                    );
+                }
+            }
+        }
+
+        // Over the cells and their content, under positioned boxes
+        self.draw_table_borders(scene, parent_style_transform, clip_rect);
+
+        if let Some(cells) = stuck {
+            let origin = self.frame.border_box.origin().to_vec2();
+            let grid_transform = parent_style_transform * Affine::translate(origin);
+            if self.is_visible() {
+                self.draw_table_row_backgrounds(scene, grid_transform, true);
+            }
+            for child_id in self.node.paint_children.borrow().iter().flatten() {
+                if cells.contains(child_id) {
+                    self.render_node(
+                        scene,
+                        *child_id,
+                        parent_style_transform,
+                        clip_rect,
+                        content_clip,
+                    );
+                }
             }
         }
 
@@ -1597,6 +1749,172 @@ impl ElementCx<'_, '_> {
                 * image.display_transform(image_orientation);
 
             scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
+        }
+    }
+
+    /// Draw the inline boxes and text of one group of an inline root, `None` for what lies
+    /// in no group, then the groups inside it.
+    fn draw_inline_pass(
+        &self,
+        scene: &mut impl PaintScene,
+        pass: &InlinePass<'_, '_>,
+        group: Option<usize>,
+    ) {
+        let InlinePass {
+            text,
+            boxes,
+            grouped,
+            line_local,
+            clip_rect,
+            content_clip,
+        } = *pass;
+        let text_layout = text.layout;
+        let first_line = text.first_line;
+        let vertical_flow = text.vertical_flow;
+        let line_transform = |line: &parley::Line<'_, TextBrush>| self.transform * line_local(line);
+        // A `background-clip: text` mask holds the text alone
+        let is_mask = self.context.draw_text_context.borrow().is_mask;
+
+        // Inline boxes' decorations, behind the text and selection highlight
+        if !is_mask {
+            self.draw_inline_backgrounds(scene, text, boxes, group);
+        }
+
+        // Render text selection highlight (if any) using cached selection ranges
+        let selection = self.context.selection_ranges.get(&self.node.id);
+        if let Some(&(sel_start, sel_end)) = selection.filter(|_| !is_mask && group.is_none()) {
+            crate::text::draw_text_selection(
+                scene,
+                &text_layout.layout,
+                &line_transform,
+                sel_start,
+                sel_end,
+            );
+        }
+
+        // `None` draws every run; an empty list draws none
+        let nodes = boxes.nodes_in(group);
+        if nodes.is_none_or(|nodes| !nodes.is_empty()) {
+            let nodes: HashSet<NodeId> = nodes.unwrap_or_default().iter().copied().collect();
+            let line_range = boxes.lines_in(group, text_layout.layout.len());
+            let lines = || {
+                line_range
+                    .clone()
+                    .filter_map(|index| Some((index, text_layout.layout.get(index)?)))
+            };
+            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            if let Some(cuts) = text.cuts {
+                draw_text_context.cuts.clone_from(cuts);
+            }
+
+            // Shadows of all the text, under all of it
+            if !is_mask {
+                crate::text_shadow::draw_text_shadows(
+                    scene,
+                    self.context.dom,
+                    lines().map(|(_, line)| line),
+                    self.transform,
+                    self.scale,
+                    |shadow, shadowed| {
+                        let shadowed: Vec<NodeId> = shadowed
+                            .iter()
+                            .copied()
+                            .filter(|node| nodes.is_empty() || nodes.contains(node))
+                            .collect();
+                        if shadowed.is_empty() {
+                            return;
+                        }
+                        let line_transform = line_local;
+                        draw_text_context.only_nodes.extend(&shadowed);
+                        crate::text::stroke_text(
+                            shadow,
+                            lines(),
+                            self.context.dom,
+                            line_transform,
+                            self.scale,
+                            self.node.id,
+                            first_line,
+                            &mut draw_text_context,
+                            vertical_flow,
+                        );
+                        crate::text_marks::draw_line_hyphens(
+                            shadow,
+                            text_layout,
+                            self.context.dom,
+                            line_transform,
+                            self.scale,
+                            line_range.clone(),
+                            &draw_text_context.only_nodes,
+                            &draw_text_context.cuts,
+                        );
+                        crate::text_marks::draw_emphasis_marks(
+                            shadow,
+                            text_layout,
+                            self.context.dom,
+                            line_transform,
+                            self.scale,
+                            line_range.clone(),
+                            &draw_text_context.only_nodes,
+                            &draw_text_context.cuts,
+                        );
+                        draw_text_context.only_nodes.clear();
+                    },
+                );
+            }
+
+            // Render text
+            draw_text_context.only_nodes.extend(&nodes);
+            crate::text::stroke_text(
+                scene,
+                lines(),
+                self.context.dom,
+                &line_transform,
+                self.scale,
+                self.node.id,
+                first_line,
+                &mut draw_text_context,
+                vertical_flow,
+            );
+            crate::text_marks::draw_line_hyphens(
+                scene,
+                text_layout,
+                self.context.dom,
+                &line_transform,
+                self.scale,
+                line_range.clone(),
+                &draw_text_context.only_nodes,
+                &draw_text_context.cuts,
+            );
+            crate::text_marks::draw_emphasis_marks(
+                scene,
+                text_layout,
+                self.context.dom,
+                &line_transform,
+                self.scale,
+                line_range.clone(),
+                &draw_text_context.only_nodes,
+                &draw_text_context.cuts,
+            );
+            draw_text_context.only_nodes.clear();
+            draw_text_context.cuts.clear();
+        }
+
+        if !is_mask {
+            self.draw_inline_outlines(scene, text, boxes, group);
+        }
+
+        for &child in boxes.groups_in(group) {
+            let Some(layers) = self.push_inline_group(scene, text, boxes, child) else {
+                continue;
+            };
+            self.draw_inline_pass(scene, pass, Some(child));
+            let first = grouped.partition_point(|&(_, group)| group < child);
+            for &(id, _) in grouped[first..].iter().take_while(|&&(_, g)| g == child) {
+                self.context.hidden_boxes.borrow_mut().remove(&id);
+                self.render_node(scene, id, self.transform, clip_rect, content_clip);
+                self.context.hidden_boxes.borrow_mut().insert(id);
+            }
+            self.pop_inline_group(scene, layers);
         }
     }
 

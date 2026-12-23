@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use markup5ever::{QualName, local_name, ns};
 use parley::{
-    FontContext, InlineBox, InlineBoxKind, LayoutContext, TreeBuilder, WhiteSpaceCollapse,
+    FontContext, InlineBox, InlineBoxKind, LayoutContext, Strut, TreeBuilder, WhiteSpaceCollapse,
 };
 use style::{
     computed_values::hyphens::T as Hyphens,
@@ -20,6 +20,7 @@ use style::{
 };
 use thin_vec::ThinVec;
 
+use crate::inline_box::{InlineSides, edge_box_id};
 use crate::{
     BaseDocument, ElementData, Node, NodeData,
     layout::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
@@ -37,6 +38,7 @@ use super::{
     first_line::{FirstLineBuild, FirstLineExtent},
     font_variants::{self, CapsPlan},
     hyphenation,
+    line_fonts::font_metrics,
     list::{BULLET_FONT_FAMILY, collect_list_item_children},
     replaced::is_replaced_element,
     ruby::collect_ruby_children,
@@ -292,15 +294,6 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
     }
 }
 
-/// Convert a relative line height to an absolute one
-fn resolve_line_height(line_height: parley::LineHeight, font_size: f32) -> f32 {
-    match line_height {
-        parley::LineHeight::FontSizeRelative(relative) => relative * font_size,
-        parley::LineHeight::Absolute(absolute) => absolute,
-        parley::LineHeight::MetricsRelative(relative) => relative * font_size, //unreachable!(),
-    }
-}
-
 /// Result of classifying the in-flow children of a flow container as
 /// all-block, all-inline and/or all-out-of-flow.
 struct FlowClassification {
@@ -308,6 +301,8 @@ struct FlowClassification {
     all_inline: bool,
     all_out_of_flow: bool,
     has_contents: bool,
+    /// Whitespace which `white-space` preserves, so a block of nothing else has a line.
+    has_preserved_space: bool,
 }
 
 impl Default for FlowClassification {
@@ -317,8 +312,27 @@ impl Default for FlowClassification {
             all_inline: true,
             all_out_of_flow: true,
             has_contents: false,
+            has_preserved_space: false,
         }
     }
+}
+
+/// Whether `white-space` keeps the whitespace of the text node `node_id` as a line.
+fn keeps_a_line(doc: &BaseDocument, node_id: NodeId) -> bool {
+    use style::computed_values::white_space_collapse::T as Collapse;
+
+    let node = &doc.nodes[node_id];
+    let NodeData::Text(text) = &node.data else {
+        return false;
+    };
+    let style = node.parent.and_then(|id| doc.nodes[id].primary_styles());
+    style.is_some_and(
+        |style| match style.get_inherited_text().white_space_collapse {
+            Collapse::Collapse => false,
+            Collapse::PreserveBreaks => text.content.contains('\n'),
+            Collapse::Preserve | Collapse::BreakSpaces => !text.content.is_empty(),
+        },
+    )
 }
 
 /// Classify a flow container's children (including its ::before/::after
@@ -383,6 +397,7 @@ fn classify_flow_children(
 
             // Ignore nodes that are entirely whitespace
             if child.is_whitespace_node() {
+                classification.has_preserved_space |= keeps_a_line(doc, child_id);
                 continue;
             }
 
@@ -543,7 +558,12 @@ fn collect_layout_children_with_wrap(
     // Skip further construction if the node has no children or psuedo-children
     {
         let node = &doc.nodes[container_node_id];
-        if node.flat_children().is_empty() && node.before().is_none() && node.after().is_none() {
+        // An empty editing host still needs its line
+        if node.flat_children().is_empty()
+            && node.before().is_none()
+            && node.after().is_none()
+            && !node.is_editing_host()
+        {
             return;
         }
     }
@@ -632,7 +652,16 @@ fn collect_layout_children_with_wrap(
             let mut classification = FlowClassification::default();
             classify_flow_children(doc, container_node_id, &mut classification);
 
-            if classification.all_out_of_flow {
+            let holds_a_line = classification.has_preserved_space
+                || (doc.nodes[container_node_id].is_editing_host()
+                    && doc.nodes[container_node_id]
+                        .flat_children()
+                        .iter()
+                        .all(|&id| {
+                            let child = &doc.nodes[id];
+                            child.data.kind() == NodeKind::Comment || child.is_whitespace_node()
+                        }));
+            if classification.all_out_of_flow && !holds_a_line {
                 // Contents-transparent: a display:contents child may be
                 // holding the out-of-flow elements (otherwise the contents
                 // node itself would be pushed as a layout box).
@@ -1043,6 +1072,15 @@ fn is_text_combined(nodes: &crate::NodeTree, node_id: NodeId) -> bool {
     combines_text(&style, parent_style.as_deref().map(|style| &**style))
 }
 
+/// Push a line break that survives white space collapsing, then return to `collapse_mode`.
+fn push_forced_break(builder: &mut TreeBuilder<'_, TextBrush>, collapse_mode: WhiteSpaceCollapse) {
+    builder.push_style_modification_span(&[]);
+    builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+    builder.push_text("\n");
+    builder.pop_style_span();
+    builder.set_white_space_mode(collapse_mode);
+}
+
 /// `first_line` restyles that much of the text with the root's `::first-line` style, if
 /// it has one.
 pub(crate) fn build_inline_layout_into(
@@ -1078,7 +1116,7 @@ pub(crate) fn build_inline_layout_into(
         ))
     });
 
-    let root_line_height = resolve_line_height(parley_style.line_height, parley_style.font_size);
+    let strut = font_metrics(layout_ctx, font_ctx, scale, &parley_style);
 
     // Read before the builder borrows the font context for the whole build.
     let caps_plans = font_variants::plan_caps(nodes, font_ctx, inline_context_root_node_id);
@@ -1144,7 +1182,6 @@ pub(crate) fn build_inline_layout_into(
             before_id,
             collapse_mode,
             text_transform,
-            root_line_height,
             &caps_plans,
             &mut first_line,
         );
@@ -1157,7 +1194,6 @@ pub(crate) fn build_inline_layout_into(
             child_id,
             collapse_mode,
             text_transform,
-            root_line_height,
             &caps_plans,
             &mut first_line,
         );
@@ -1170,7 +1206,6 @@ pub(crate) fn build_inline_layout_into(
             after_id,
             collapse_mode,
             text_transform,
-            root_line_height,
             &caps_plans,
             &mut first_line,
         );
@@ -1181,6 +1216,11 @@ pub(crate) fn build_inline_layout_into(
     }
 
     text_layout.text = builder.build_into(&mut text_layout.layout);
+    text_layout.layout.set_strut(Strut {
+        ascent: strut.ascent,
+        descent: strut.descent,
+        line_height: strut.line_height,
+    });
     emphasis::build_emphasis_marks(nodes, layout_ctx, font_ctx, text_layout, scale);
     return;
 
@@ -1193,7 +1233,6 @@ pub(crate) fn build_inline_layout_into(
         node_id: NodeId,
         collapse_mode: WhiteSpaceCollapse,
         parent_text_transform: TextTransform,
-        root_line_height: f32,
         caps_plans: &HashMap<NodeId, CapsPlan>,
         first_line: &mut Option<FirstLineBuild>,
     ) {
@@ -1252,7 +1291,6 @@ pub(crate) fn build_inline_layout_into(
                                 child_id,
                                 collapse_mode,
                                 text_transform,
-                                root_line_height,
                                 caps_plans,
                                 first_line,
                             );
@@ -1279,35 +1317,41 @@ pub(crate) fn build_inline_layout_into(
                         } else if *tag_name == local_name!("br") {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             // TODO: update span id for br spans
-                            builder.push_style_modification_span(&[]);
-                            builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
-                            builder.push_text("\n");
-                            builder.pop_style_span();
-                            builder.set_white_space_mode(collapse_mode);
+                            push_forced_break(builder, collapse_mode);
                         } else {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                            let mut style = node
+                            let style = node
                                 .primary_styles()
                                 .map(|s| stylo_to_parley::style(node.id, &s))
                                 .unwrap_or_default();
 
                             // dbg!(&style);
 
-                            // The element's own values, before the line-height floor.
                             let first_line_own = first_line.is_some().then(|| style.clone());
-                            let font_size = style.font_size;
-
-                            // Floor the line-height of the span by the line-height of the inline context
-                            // See https://www.w3.org/TR/CSS21/visudet.html#line-height
-                            style.line_height = parley::LineHeight::Absolute(
-                                resolve_line_height(style.line_height, font_size)
-                                    .max(root_line_height),
-                            );
 
                             // dbg!(node_id);
                             // dbg!(&style);
 
                             builder.push_style_span(style);
+                            // Room on the line for the box's margin, border and padding.
+                            // The base only tells a percentage apart from zero here
+                            let has_edges = node
+                                .primary_styles()
+                                .is_some_and(|s| InlineSides::of(&s, 1000.0).has_inline_edges());
+                            let push_edge = |builder: &mut TreeBuilder<'_, TextBrush>, kind| {
+                                if has_edges {
+                                    builder.push_inline_box(InlineBox {
+                                        id: edge_box_id(node_id),
+                                        kind,
+                                        // Overridden by push_inline_box method
+                                        index: 0,
+                                        // The width is set during layout
+                                        width: 0.0,
+                                        height: 0.0,
+                                    });
+                                }
+                            };
+                            push_edge(builder, InlineBoxKind::SpanStart);
                             if let (Some(first_line), Some(own)) =
                                 (first_line.as_mut(), &first_line_own)
                             {
@@ -1322,7 +1366,6 @@ pub(crate) fn build_inline_layout_into(
                                     before_id,
                                     collapse_mode,
                                     text_transform,
-                                    root_line_height,
                                     caps_plans,
                                     first_line,
                                 );
@@ -1336,7 +1379,6 @@ pub(crate) fn build_inline_layout_into(
                                     child_id,
                                     collapse_mode,
                                     text_transform,
-                                    root_line_height,
                                     caps_plans,
                                     first_line,
                                 );
@@ -1349,7 +1391,6 @@ pub(crate) fn build_inline_layout_into(
                                     after_id,
                                     collapse_mode,
                                     text_transform,
-                                    root_line_height,
                                     caps_plans,
                                     first_line,
                                 );
@@ -1358,6 +1399,7 @@ pub(crate) fn build_inline_layout_into(
                             if let Some(first_line) = first_line.as_mut() {
                                 first_line.leave(builder);
                             }
+                            push_edge(builder, InlineBoxKind::SpanEnd);
                             builder.pop_style_span();
                         }
                     }
@@ -1394,8 +1436,18 @@ pub(crate) fn build_inline_layout_into(
                         let text = hyphenation::apply(&content, hyphens, lang);
                         let font = styles.get_font();
                         let caps = caps_plans.get(&node_id).copied();
+                        let preserves_breaks = styles.get_inherited_text().white_space_collapse
+                            == style::computed_values::white_space_collapse::T::PreserveBreaks;
                         let push = |builder: &mut TreeBuilder<'_, TextBrush>, text: &str| {
-                            font_variants::push_text(builder, text, font, caps)
+                            if !preserves_breaks {
+                                return font_variants::push_text(builder, text, font, caps);
+                            }
+                            for (index, line) in text.split('\n').enumerate() {
+                                if index > 0 {
+                                    push_forced_break(builder, collapse_mode);
+                                }
+                                font_variants::push_text(builder, line, font, caps);
+                            }
                         };
                         match first_line {
                             Some(first_line) => first_line.push_text(builder, &text, push),

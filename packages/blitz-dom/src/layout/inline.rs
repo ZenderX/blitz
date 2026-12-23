@@ -1,5 +1,5 @@
 use blitz_traits::node_id::NodeId;
-use parley::{Alignment, AlignmentOptions, IndentOptions};
+use parley::{Alignment, AlignmentOptions, BoxAlign, IndentOptions};
 use style::properties::ComputedValues;
 use style::values::computed::TextAlignLast;
 use style::values::specified::TextAlignKeyword;
@@ -19,9 +19,11 @@ use parley::YieldData;
 #[cfg(feature = "floats")]
 use taffy::{Clear, Float, prelude::TaffyMaxContent};
 
+use super::baseline::BorderBox;
 use super::first_line::FirstLineExtent;
-use super::{hyphenation, resolve_calc_value, ruby};
+use super::{hyphenation, line_clamp, resolve_calc_value, ruby};
 use crate::BaseDocument;
+use crate::inline_box::{InlineSides, edge_box_owner};
 
 impl BaseDocument {
     pub(crate) fn compute_inline_layout(
@@ -250,12 +252,18 @@ impl BaseDocument {
                 .unwrap_or(content_box_inset.horizontal_axis_sum())
                 .maybe_clamp(node_min_size.width, node_max_size.width)
                 .max(pb_sum.width);
+            // An empty editing host keeps a line for its caret
+            let caret_line = if self.nodes[node_id].is_editing_host() {
+                self.nodes[node_id].line_height()
+            } else {
+                0.0
+            };
             // Only an auto height comes from the ratio
             let auto_height = match aspect_ratio {
                 Some(ratio) => {
                     (width - box_sizing_adjustment.width) / ratio + box_sizing_adjustment.height
                 }
-                None => content_box_inset.vertical_axis_sum(),
+                None => content_box_inset.vertical_axis_sum() + caret_line,
             };
             let height = set_size
                 .height
@@ -301,7 +309,8 @@ impl BaseDocument {
                 }),
         };
 
-        // Compute size of inline boxes
+        // Compute size of inline boxes. A full layout even when measuring: only it reports
+        // where a box's content puts its baseline.
         let child_inputs = taffy::tree::LayoutInput {
             known_dimensions: Size::NONE,
             available_space,
@@ -310,6 +319,8 @@ impl BaseDocument {
             // Atomic inlines (e.g. inline-block) establish independent formatting
             // contexts: their margins never collapse with their children's margins.
             vertical_margins_are_collapsible: taffy::Line::FALSE,
+            run_mode: RunMode::PerformLayout,
+            axis: RequestedAxis::Both,
             ..inputs
         };
         #[cfg(feature = "floats")]
@@ -323,20 +334,31 @@ impl BaseDocument {
             self.build_first_line(node_id, &mut inline_layout, FirstLineExtent::All);
         }
 
-        // A ruby container's annotations reach past its box, which only a full layout reports.
-        let ruby_inputs = taffy::tree::LayoutInput {
-            run_mode: RunMode::PerformLayout,
-            axis: RequestedAxis::Both,
-            ..child_inputs
-        };
         let mut ruby_reaches: Vec<ruby::LineReach> = Vec::new();
 
         // Update inline boxes
+        let mut box_aligns = Vec::new();
         for ibox in inline_layout.layout.inline_boxes_mut() {
+            if ibox.kind.is_span_edge() {
+                let base = available_space.width.into_option().unwrap_or(0.0);
+                let width = self.nodes[edge_box_owner(ibox.id)]
+                    .primary_styles()
+                    .map_or(0.0, |style| {
+                        InlineSides::of(&style, base).edge_width(ibox.kind)
+                    });
+                ibox.width = width * scale;
+                continue;
+            }
             let style = self.nodes[NodeId::from_u64(ibox.id)].style_in_parent_frame();
             let margin = style
                 .margin
                 .resolve_or_zero(inputs.parent_size, resolve_calc_value);
+            let padding_border = style
+                .padding
+                .resolve_or_zero(inputs.parent_size, resolve_calc_value)
+                + style
+                    .border
+                    .resolve_or_zero(inputs.parent_size, resolve_calc_value);
 
             #[cfg(feature = "floats")]
             let is_floated = style.float.is_floated();
@@ -349,7 +371,7 @@ impl BaseDocument {
             } else if self.nodes[NodeId::from_u64(ibox.id)].is_ruby_container() {
                 // The box reserves its base's part above the baseline, so that the base sits on
                 // the line's baseline; the line box makes room for the rest.
-                let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), ruby_inputs);
+                let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), child_inputs);
                 let extent = ruby::LineExtent::of(&output);
                 ibox.width = (margin.left + margin.right + output.size.width) * scale;
                 ibox.height = (margin.top + extent.baseline).max(0.0) * scale;
@@ -361,11 +383,25 @@ impl BaseDocument {
             } else {
                 let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), child_inputs);
                 ibox.width = (margin.left + margin.right + output.size.width) * scale;
-                // Vertical margins adjust the space the box reserves in the line, but the
-                // reserved space cannot be negative.
-                ibox.height = (margin.top + margin.bottom + output.size.height).max(0.0) * scale;
+                let height = margin.top + output.size.height + margin.bottom;
+                ibox.height = height * scale;
+                let id = NodeId::from_u64(ibox.id);
+                let border_box = BorderBox {
+                    height: output.size.height,
+                    padding_border,
+                };
+                let ascent = self
+                    .atomic_baseline(id, border_box, output.baselines.first)
+                    .map_or(height, |baseline| margin.top + baseline);
+                let align = match self.box_align(id, height, ascent) {
+                    BoxAlign::Baseline(ascent) => BoxAlign::Baseline(ascent * scale),
+                    edge => edge,
+                };
+                box_aligns.push((ibox.id, align));
             }
         }
+
+        inline_layout.layout.set_box_aligns(box_aligns);
 
         // TODO: Resolve against style widths as well as known dimensions
         let text_indent = self.nodes[node_id]
@@ -404,6 +440,9 @@ impl BaseDocument {
                     AvailableSpace::MinContent => {
                         let mut width: f32 = 0.0;
                         for ibox in inline_layout.layout.inline_boxes_mut() {
+                            if ibox.kind.is_span_edge() {
+                                continue;
+                            }
                             let style =
                                 self.nodes[NodeId::from_u64(ibox.id)].style_in_parent_frame();
 
@@ -434,6 +473,9 @@ impl BaseDocument {
                         let mut right_band: f32 = 0.0;
                         let mut width: f32 = 0.0;
                         for ibox in inline_layout.layout.inline_boxes_mut() {
+                            if ibox.kind.is_span_edge() {
+                                continue;
+                            }
                             let style =
                                 self.nodes[NodeId::from_u64(ibox.id)].style_in_parent_frame();
                             let float = style.float;
@@ -477,8 +519,8 @@ impl BaseDocument {
                     AvailableSpace::Definite(limit) => (limit * scale)
                         .min(max_content_width + float_width)
                         .max(min_content_width),
-                }
-                .ceil();
+                };
+                let computed_width = ceil_to_layout_unit(computed_width);
 
                 let style_width = node_size.width.map(|w| w * scale);
                 let min_width = node_min_size.width.map(|w| w * scale);
@@ -519,7 +561,7 @@ impl BaseDocument {
                 .inline_layout_data = Some(inline_layout);
 
             let measured_size = inputs.known_dimensions.unwrap_or(taffy::Size {
-                width: width.ceil() / scale,
+                width: ceil_to_layout_unit(width) / scale,
                 // Height is ignored if RequestedAxis if Horizontal
                 height: 0.0,
             });
@@ -821,19 +863,8 @@ impl BaseDocument {
         #[allow(unused_mut)]
         let mut height = inline_layout.layout.height() + ruby_room.total();
 
-        // HACK. TODO: fix in Parley.
-        //
-        // A forced line break (e.g. `<br>` or a preserved newline) at the end of the
-        // inline content ends the final line box but must not generate an extra empty
-        // line box after it. Parley produces a trailing empty line in this case
-        // (text-editor semantics), so we exclude that line from the measured height.
-        // if inline_layout.text.ends_with('\n') {
-        //     if let Some(last_line) = inline_layout.layout.lines().last() {
-        //         if last_line.items().next().is_none() {
-        //             height -= last_line.metrics().line_height;
-        //         }
-        //     }
-        // }
+        let trailing_line = trailing_empty_line(&inline_layout.layout);
+        height -= trailing_line;
 
         #[cfg(feature = "floats")]
         {
@@ -850,6 +881,15 @@ impl BaseDocument {
             width: width / scale,
             height: height / scale,
         };
+        // A clamped root is as tall as the lines it keeps; the rest overflow it
+        let sized = taffy::Size {
+            height: inline_layout.clamp.map_or(height, |cut| {
+                // The dropped lines may hold the trailing one, already left out
+                line_clamp::kept_height(&inline_layout.layout, height + trailing_line, cut.keep)
+                    .min(height)
+            }) / scale,
+            ..measured_size
+        };
 
         // Unbreakable content (e.g. `white-space: pre` text) may overflow the max advance the
         // lines were broken at. `width` is the advance the lines were broken at, so the actual
@@ -859,7 +899,7 @@ impl BaseDocument {
         let clamped_size = inputs
             .known_dimensions
             .or(node_size)
-            .unwrap_or(measured_size + content_box_inset.sum_axes())
+            .unwrap_or(sized + content_box_inset.sum_axes())
             .maybe_clamp(node_min_size, node_max_size);
         let final_size = Size {
             width: clamped_size.width,
@@ -877,7 +917,9 @@ impl BaseDocument {
         // Store sizes and positions of inline boxes
         for line in inline_layout.layout.lines() {
             for item in line.items() {
-                if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
+                if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item
+                    && !ibox.kind.is_span_edge()
+                {
                     let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
                     let style = node.style_in_parent_frame();
                     let padding = style
@@ -944,10 +986,8 @@ impl BaseDocument {
                         // cache). The size cannot be recovered from `ibox` dimensions as the
                         // space reserved in the line is clamped to be non-negative.
                         let is_ruby = self.nodes[NodeId::from_u64(ibox.id)].is_ruby_container();
-                        let output = self.compute_child_layout(
-                            taffy::NodeId::from(ibox.id),
-                            if is_ruby { ruby_inputs } else { child_inputs },
-                        );
+                        let output =
+                            self.compute_child_layout(taffy::NodeId::from(ibox.id), child_inputs);
                         let size = output.size;
                         let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
 
@@ -986,14 +1026,11 @@ impl BaseDocument {
                         layout.size = size;
                         layout.location.x =
                             (ibox.x / scale) + margin.left + container_pb.left + inset_offset.x;
-                        // A negative `margin-top` shrinks the space the box reserves in the
-                        // line but does not move the box itself, which stays anchored to the
-                        // bottom of the reserved space.
                         let top = if is_ruby {
                             // The reserved space ends at the line's baseline, where the base's sits.
                             (ibox.y + ibox.height) / scale - ruby::LineExtent::of(&output).baseline
                         } else {
-                            (ibox.y / scale) + margin.top.max(0.0)
+                            (ibox.y / scale) + margin.top
                         };
                         layout.location.y = top + container_pb.top + inset_offset.y;
                         layout.padding = padding; //.map(|p| p / scale);
@@ -1015,6 +1052,8 @@ impl BaseDocument {
             .next()
             .map(|line| (line.metrics().baseline / scale) + container_pb.top);
 
+        let clamp_owner = inline_layout.clamp.map(|cut| cut.owner);
+
         // Put layout back
         self.nodes[node_id]
             .data
@@ -1025,10 +1064,15 @@ impl BaseDocument {
         LayoutOutput {
             size: final_size,
             scrollable_overflow_rect: {
-                let content_extent = taffy::Size {
+                let mut content_extent = taffy::Size {
                     width: content_width,
                     height: measured_size.height,
                 } + padding.sum_axes();
+                // Lines past a clamp overflow a box inside the clamped one without its
+                // bottom padding, as in Chrome
+                if clamp_owner.is_some_and(|owner| owner != node_id) {
+                    content_extent.height += border.top - padding.bottom;
+                }
                 taffy::Rect {
                     left: 0.0,
                     right: content_extent.width,
@@ -1043,6 +1087,35 @@ impl BaseDocument {
                 && final_size.height == 0.0
                 && measured_size.height == 0.0,
         }
+    }
+}
+
+/// Shrink-to-fit widths round up to Chrome's 1/64 px: whole pixels add up over nested
+/// boxes.
+fn ceil_to_layout_unit(width: f32) -> f32 {
+    (width * 64.0).ceil() / 64.0
+}
+
+/// The height of the empty line box Parley leaves after a forced break (`<br>`, a
+/// preserved newline) that ends the content: text editors need it, CSS generates none.
+fn trailing_empty_line(layout: &parley::Layout<crate::node::TextBrush>) -> f32 {
+    let Some(index) = layout.len().checked_sub(2) else {
+        return 0.0;
+    };
+    let (Some(broken), Some(last)) = (layout.get(index), layout.get(index + 1)) else {
+        return 0.0;
+    };
+    let holds_box = last.items().any(|item| {
+        matches!(item, parley::PositionedLayoutItem::InlineBox(ibox)
+            if ibox.kind.takes_space())
+    });
+    if broken.break_reason() == parley::BreakReason::Explicit
+        && last.text_range().is_empty()
+        && !holds_box
+    {
+        last.metrics().line_height
+    } else {
+        0.0
     }
 }
 

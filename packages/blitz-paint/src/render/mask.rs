@@ -89,6 +89,12 @@ impl ElementCx<'_, '_> {
             return;
         }
 
+        self.apply_css_mask(scene);
+        scene.pop_layer(); // Isolation layer
+    }
+
+    /// Multiply the alpha of the layer being drawn by the mask's.
+    pub(super) fn apply_css_mask(&self, scene: &mut impl PaintScene) {
         scene.push_layer(
             BlendMode::new(Mix::Normal, Compose::DestIn),
             1.0,
@@ -99,7 +105,6 @@ impl ElementCx<'_, '_> {
         );
         self.draw_css_mask(scene);
         scene.pop_layer(); // Mask (DestIn) layer
-        scene.pop_layer(); // Isolation layer
     }
 
     /// Draw the mask image layers (analogous to `draw_background` for `background-image`)

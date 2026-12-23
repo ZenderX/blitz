@@ -35,6 +35,19 @@ pub struct TextLayout {
     /// The `text-emphasis-style` mark of each node in the layout that sets one, laid out
     /// alone in that node's font at half its size (css-text-decor-3 §3.1).
     pub emphasis_marks: HashMap<NodeId, parley::layout::Layout<TextBrush>>,
+    /// Set by the layout of the `-webkit-line-clamp` box above this inline root.
+    pub(crate) clamp: Option<LineClampCut>,
+}
+
+/// The lines one inline root keeps under a clamped box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LineClampCut {
+    /// The clamped box. The cut is stale once it no longer clamps.
+    pub(crate) owner: NodeId,
+    /// Lines that count towards the height, at least one.
+    pub(crate) keep: usize,
+    /// Whether line `keep` ends in an ellipsis.
+    pub(crate) ellipsis: bool,
 }
 
 /// The hyphen glyph shown where a line breaks at a soft hyphen (css-text-3 §5.4), in the

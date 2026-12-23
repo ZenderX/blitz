@@ -134,6 +134,8 @@ impl BaseDocument {
             self.flush_styles_to_layout(root_node_id);
             timer.record_time("flush");
 
+            self.drop_stale_line_clamps();
+
             // Next we resolve layout with the data resolved by stlist
             self.resolve_layout();
             timer.record_time("layout");

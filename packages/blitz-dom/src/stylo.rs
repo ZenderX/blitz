@@ -1273,6 +1273,19 @@ impl<'a> TElement for BlitzNode<'a> {
                 }
             }
 
+            // On a table only the width: the UA sheet gives the style, `outset`
+            if *name == local_name!("border")
+                && *tag == local_name!("table")
+                && let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars())
+            {
+                use style::values::specified::BorderSideWidth;
+                let width = BorderSideWidth::from_px(px as f32);
+                push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderLeftWidth(width));
+            }
+
             // `body` carries four legacy margin attributes, as pixel lengths:
             // marginwidth and marginheight set both sides of an axis, and
             // leftmargin and topmargin set one side each.
@@ -1731,9 +1744,9 @@ fn sync_anonymous_block_styles(
     }
 }
 
-/// Whether a node's `background-image`/`mask-image`/`shape-outside` layers need flushing to
-/// dedicated storage on the node: the URLs referenced by the new style differ
-/// from the image data currently stored on the node.
+/// Whether a node's `background-image`/`mask-image`/`shape-outside`/`border-image` layers
+/// need flushing to dedicated storage on the node: the URLs referenced by the new
+/// style differ from the image data currently stored on the node.
 fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
     use crate::node::ImageResourceData;
     use style::url::ComputedUrl;
@@ -1766,6 +1779,10 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
             || out_of_sync(
                 crate::layout::damage::shape_outside_layers(style),
                 &el.shape_outside_images,
+            )
+            || out_of_sync(
+                std::slice::from_ref(&style.get_border().border_image_source),
+                &el.border_images,
             )
     })
 }

@@ -1,11 +1,13 @@
 use blitz_traits::node_id::NodeId;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::fixed::is_fixed_positioned;
+use super::table_borders::apply_collapsed_borders;
 use super::writing_mode;
 use crate::Node;
 use crate::net::ResourceHandler;
-use crate::node::{LayoutFlow, NodeFlags};
+use crate::node::{LayoutFlow, NodeFlags, SpecialElementData};
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
 };
@@ -13,6 +15,8 @@ use style::Zero;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
+
+use crate::inline_box::{InlineSides, is_inline_box};
 use style::url::ComputedUrl;
 use style::values::computed::Float;
 use style::values::computed::Overflow;
@@ -219,6 +223,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             || old_box.position != new_box.position
             || old_box.contain != new_box.contain
             || old.clone_visibility() != new.clone_visibility()
+            || old.clone_border_collapse() != new.clone_border_collapse()
         {
             return true;
         }
@@ -259,6 +264,14 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
         }
 
         if new.is_pseudo_style() && old.get_counters().content != new.get_counters().content {
+            return true;
+        }
+
+        // An inline box's edges are boxes of its line's layout
+        if is_inline_box(new)
+            && InlineSides::of(old, 1000.0).has_inline_edges()
+                != InlineSides::of(new, 1000.0).has_inline_edges()
+        {
             return true;
         }
 
@@ -601,6 +614,36 @@ impl BaseDocument {
         (offset, clip, escapes_root_clip)
     }
 
+    /// The cells starting in a sticky row or row group of the table `table_id`, each with
+    /// the `z-index` it takes from them.
+    fn cells_in_sticky_rows(&self, table_id: NodeId) -> HashMap<NodeId, i32> {
+        let Some(SpecialElementData::TableRoot(table)) = self.nodes[table_id]
+            .element_data()
+            .map(|element| &element.special_data)
+        else {
+            return HashMap::new();
+        };
+        let sticky_z_index = |id: NodeId| {
+            let style = self.nodes[id].primary_styles()?;
+            (style.clone_position() == Position::Sticky)
+                .then(|| style.clone_z_index().integer_or(0))
+        };
+        let rows: Vec<Option<i32>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                let own = sticky_z_index(row.node_id);
+                let group = row.group.and_then(sticky_z_index);
+                own.filter(|&z_index| z_index != 0).or(group).or(own)
+            })
+            .collect();
+        table
+            .cells
+            .iter()
+            .filter_map(|cell| Some((cell.node_id, (*rows.get(cell.rows().0)?)?)))
+            .collect()
+    }
+
     /// The `z-index` to hoist `child_id` to its stacking context with, or `None` to paint it
     /// with its parent. A non-zero `z-index` is hoisted. A fixed box of `z-index` auto or 0
     /// is too, as it paints above in-flow content even where its parent would paint below a
@@ -651,11 +694,12 @@ impl BaseDocument {
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Background);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Mask);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::ShapeOutside);
+            self.flush_image_layers_from_style(node_id, ImageLayerKind::Border);
         }
     }
 
-    /// Flush a CSS image layer list (`background-image`, `mask-image` or the
-    /// `shape-outside` image) from style to dedicated storage on the node, fetching
+    /// Flush a CSS image layer list (`background-image`, `mask-image`, the
+    /// `shape-outside` image or the `border-image-source`) from style to dedicated storage on the node, fetching
     /// any images which are not yet loaded.
     fn flush_image_layers_from_style(&mut self, node_id: NodeId, kind: ImageLayerKind) {
         let doc_id = self.id();
@@ -686,6 +730,10 @@ impl BaseDocument {
             ImageLayerKind::ShapeOutside => {
                 (shape_outside_layers(&style), &mut elem.shape_outside_images)
             }
+            ImageLayerKind::Border => (
+                std::slice::from_ref(&style.get_border().border_image_source),
+                &mut elem.border_images,
+            ),
         };
 
         let len = style_images.len();
@@ -744,6 +792,10 @@ impl BaseDocument {
                 }
                 _ => None,
             };
+
+            if matches!(kind, ImageLayerKind::Border) {
+                elem.border_image_slices.clear();
+            }
 
             // Element will always exist due to resize_with above
             elem_images[idx] = new_image;
@@ -849,6 +901,8 @@ impl BaseDocument {
                 _ => hoisting,
             };
 
+            let sticky_cells = self.cells_in_sticky_rows(node_id);
+
             // Reserve space for paint_children
             let mut paint_children = self.nodes[node_id]
                 .paint_children
@@ -886,12 +940,16 @@ impl BaseDocument {
                 stacking_context.has_blended_box |= self.nodes[child_id].has_blend_mode();
 
                 // TODO: more complete hoisting detection
-                match self.hoisted_z_index(
-                    child_id,
-                    is_flex_or_grid,
-                    children_hoisting,
-                    follows_fixed_box,
-                ) {
+                let row_z_index = sticky_cells.get(&child_id).copied();
+                match self
+                    .hoisted_z_index(
+                        child_id,
+                        is_flex_or_grid,
+                        children_hoisting,
+                        follows_fixed_box,
+                    )
+                    .or(row_z_index.filter(|&z_index| z_index != 0))
+                {
                     Some(z_index) => {
                         // A box at z-index 0 is here as the fixed box, or after one.
                         *fixed_box_seen |= z_index == 0;
@@ -911,16 +969,23 @@ impl BaseDocument {
             }
 
             // Sort paint_children
-            paint_children.sort_by(|left, right| {
-                let left_node = self.nodes.get(*left).unwrap();
-                let right_node = self.nodes.get(*right).unwrap();
-                node_to_paint_order(left_node, is_flex_or_grid)
-                    .cmp(&node_to_paint_order(right_node, is_flex_or_grid))
-            });
+            let paint_order = |id: &NodeId| {
+                // A cell of a sticky row paints as a positioned box does
+                if sticky_cells.contains_key(id) {
+                    return (position_to_order(Position::Sticky), 0);
+                }
+                node_to_paint_order(self.nodes.get(*id).unwrap(), is_flex_or_grid)
+            };
+            paint_children.sort_by_key(paint_order);
 
             // Put children back
             *self.nodes[node_id].paint_children.borrow_mut() = Some(paint_children);
             *self.nodes[node_id].layout_children.borrow_mut() = Some(children);
+        }
+
+        // Over the full borders this walk has just written to the table's cells
+        if self.nodes[node_id].flags.is_table_root() {
+            apply_collapsed_borders(self, node_id);
         }
 
         if let Some(parent_stacking_context) = parent_stacking_context {

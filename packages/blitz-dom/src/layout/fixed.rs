@@ -220,7 +220,7 @@ impl BaseDocument {
     /// scroll puts it, and never shrinks for one: a wider rect only prunes less. Each step
     /// goes through that ancestor's transform, so a transformed containing block is covered
     /// too; a transform not resolved yet leaves its box damaged, which recomputes the rect.
-    fn widen_ancestors_to(&mut self, id: NodeId) {
+    pub(super) fn widen_ancestors_to(&mut self, id: NodeId) {
         let mut current = id;
         while let Some(parent_id) = self.nodes[current].layout_parent.get() {
             let overflow = self.overflow_in_parent_frame(current);

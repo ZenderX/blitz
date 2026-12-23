@@ -1,3 +1,4 @@
+use super::text_clip::TextClip;
 use super::{ElementCx, PhysicalTracks, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
@@ -29,6 +30,11 @@ use style::{
 #[cfg(feature = "tracing")]
 use tracing::warn;
 
+/// Raster background tiles one paint may draw.
+const MAX_TILES: u64 = 1 << 22;
+/// Gradient tiles are one fill each: a 4K page of 10px tiles fits.
+const MAX_GRADIENT_TILES: u64 = 1 << 17;
+
 /// A box from the CSS box model. Abstracts over the (structurally identical)
 /// computed value types of the `background-clip`/`background-origin` and
 /// `mask-clip`/`mask-origin` properties.
@@ -57,6 +63,8 @@ impl From<StyloBackgroundClip> for BoxModelBox {
 
             // TODO: support BorderArea
             StyloBackgroundClip::BorderArea => Self::BorderBox,
+            // The text mask applies inside the border box (`text_clip.rs`)
+            StyloBackgroundClip::Text => Self::BorderBox,
         }
     }
 }
@@ -142,6 +150,15 @@ impl<'a> ImageLayerStyles<'a> {
 
 impl ElementCx<'_, '_> {
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
+        self.draw_background_clipped(scene, TextClip::default());
+    }
+
+    /// [`Self::draw_background`] with the group that `background-clip: text` opens.
+    pub(super) fn draw_background_clipped(
+        &self,
+        scene: &mut impl PaintScene,
+        mut text_clip: TextClip,
+    ) {
         let bg_styles = &self.style.get_background();
         let image_data = &self.element.background_images;
         let layer_count = bg_styles.background_image.0.len();
@@ -164,7 +181,21 @@ impl ElementCx<'_, '_> {
             &self.frame.border_box_path(),
         );
 
+        // `Some` for a layer clipped to the text, `true` when it scrolls with the content
+        let text_clipped = |idx: usize| {
+            (*get_cyclic(&bg_styles.background_clip.0, idx) == StyloBackgroundClip::Text).then(
+                || {
+                    let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
+                    self.local_scroll_area(&layer).is_some()
+                },
+            )
+        };
+
         // Draw background color (if any)
+        let color_clip = text_clipped(layer_count - 1);
+        if color_clip.is_some() && self.bg_color() != Color::TRANSPARENT {
+            self.set_text_clip(scene, &mut text_clip, color_clip);
+        }
         self.draw_solid_bg(scene, &background_clip_path);
 
         for idx in (0..layer_count).rev() {
@@ -176,6 +207,7 @@ impl ElementCx<'_, '_> {
                 Some(area) => self.local_clip_path(area, layer.clip),
                 None => self.box_path(layer.clip),
             };
+            self.set_text_clip(scene, &mut text_clip, text_clipped(idx));
 
             let blend = background_blend_mode(*get_cyclic(blends, idx)).filter(|_| isolated);
             let pushed = match blend {
@@ -199,6 +231,7 @@ impl ElementCx<'_, '_> {
             self.draw_image_layer(scene, &layer);
             self.context.layer_manager.maybe_pop_layer(scene, pushed);
         }
+        self.set_text_clip(scene, &mut text_clip, None);
         self.context.layer_manager.maybe_pop_layer(scene, isolated);
     }
 
@@ -265,10 +298,20 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    pub(super) fn draw_table_row_backgrounds(&self, scene: &mut impl PaintScene) {
+    /// Fill the rows' backgrounds under `transform`, the table grid box's: those in their
+    /// place in the grid, or, with `is_stuck`, those `position: sticky` moved out of it.
+    pub(super) fn draw_table_row_backgrounds(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        is_stuck: bool,
+    ) {
         let SpecialElementData::TableRoot(table) = &self.element.special_data else {
             return;
         };
+        // Collapsed rows run between the outer grid lines, under the borders
+        let collapsed = self.collapsed_grid();
+
         let Some(grid_info) = &mut *table.computed_grid_info.borrow_mut() else {
             return;
         };
@@ -277,16 +320,32 @@ impl ElementCx<'_, '_> {
         let inner_width = cols.span() as f64;
 
         let rows = PhysicalTracks::from_tracks(&grid_info.rows);
-        let row_origin = rows.origin();
-        for (row, row_position) in table.rows.iter().zip(rows.iter()) {
+        // Track positions start inside the spacing around the grid, as the cells do
+        let left = cols.origin() as f64;
+        for (index, (row, row_position)) in table.rows.iter().zip(rows.iter()).enumerate() {
+            let shift = table.sticky.borrow().rows.get(index).copied();
+            let shift = shift.filter(|&shift| shift != taffy::Point::ZERO);
+            if shift.is_some() != is_stuck {
+                continue;
+            }
             let row_node = &self.context.dom.get_node(row.node_id).unwrap();
             let Some(style) = row_node.primary_styles() else {
                 continue;
             };
 
-            let y = (row_position.start - row_origin) as f64;
+            let y = row_position.start as f64;
             let height = (row_position.end - row_position.start) as f64;
-            let shape = Rect::new(0.0, y, inner_width, y + height).scale_from_origin(self.scale);
+            let shape = match &collapsed {
+                Some(grid) => grid.place(Rect::new(
+                    grid.columns[0],
+                    grid.rows[index],
+                    grid.columns[grid.columns.len() - 1],
+                    grid.rows[index + 1],
+                )),
+                None => {
+                    Rect::new(left, y, left + inner_width, y + height).scale_from_origin(self.scale)
+                }
+            };
 
             let current_color = style.clone_color();
             let background_color = &style.get_background().background_color;
@@ -296,17 +355,25 @@ impl ElementCx<'_, '_> {
 
             if bg_color != Color::TRANSPARENT {
                 // Fill the color
-                scene.fill(Fill::NonZero, self.transform, bg_color, None, &shape);
+                let transform = shift.map_or(transform, |shift| {
+                    let shift = Vec2::new(shift.x.into(), shift.y.into()) * self.scale;
+                    transform * Affine::translate(shift)
+                });
+                scene.fill(Fill::NonZero, transform, bg_color, None, &shape);
             }
         }
     }
 
+    fn bg_color(&self) -> Color {
+        self.style
+            .get_background()
+            .background_color
+            .resolve_to_absolute(&self.style.clone_color())
+            .as_srgb_color()
+    }
+
     fn draw_solid_bg(&self, scene: &mut impl PaintScene, shape: &BezPath) {
-        let current_color = self.style.clone_color();
-        let background_color = &self.style.get_background().background_color;
-        let bg_color = background_color
-            .resolve_to_absolute(&current_color)
-            .as_srgb_color();
+        let bg_color = self.bg_color();
 
         if bg_color != Color::TRANSPARENT {
             // Fill the color
@@ -551,6 +618,13 @@ impl ElementCx<'_, '_> {
             });
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
 
+        // `space` tiles are unbounded, and a sliced inline box draws them once per line
+        let tiles = self.context.tiles.get() + u64::from(x.count) * u64::from(y.count);
+        if tiles > MAX_TILES {
+            return;
+        }
+        self.context.tiles.set(tiles);
+
         for hc in 0..y.count {
             for wc in 0..x.count {
                 let transform = transform.then_translate(Vec2 {
@@ -627,21 +701,17 @@ impl ElementCx<'_, '_> {
         );
 
         // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
-        if x.count as u64 * y.count as u64 > 500 {
+        let tiles = self.context.tiles.get() + u64::from(x.count) * u64::from(y.count);
+        if tiles > MAX_GRADIENT_TILES {
             return;
         }
+        self.context.tiles.set(tiles);
 
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
-        let bounding_box = self.frame.border_box.bounding_box();
         let current_color = self.style.clone_color();
 
-        let (gradient, gradient_transform) = to_peniko_gradient(
-            gradient,
-            tile_rect,
-            bounding_box,
-            self.scale,
-            &current_color,
-        );
+        let (gradient, gradient_transform) =
+            to_peniko_gradient(gradient, tile_rect, self.scale, &current_color);
         let brush = anyrender::Paint::Gradient(&gradient);
 
         let transform = base_transform.then_translate(Vec2 {
@@ -687,19 +757,19 @@ fn compute_layer_position_and_size(
     let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
 
     let bg_size = if matches!(repeat_x, Round) && matches!(repeat_y, Round) {
-        let count = (container_w / bg_size.width).round();
+        let count = (container_w / bg_size.width).round().max(1.0);
         let width = container_w / count;
 
-        let count = (container_h / bg_size.height).round();
+        let count = (container_h / bg_size.height).round().max(1.0);
         let height = container_h / count;
 
         Size::new(width, height)
     } else if matches!(repeat_x, Round) {
-        let count = (container_w / bg_size.width).round();
+        let count = (container_w / bg_size.width).round().max(1.0);
         let width = container_w / count;
         Size::new(width, bg_size.height)
     } else if matches!(repeat_y, Round) {
-        let count = (container_h / bg_size.height).round();
+        let count = (container_h / bg_size.height).round().max(1.0);
         let height = container_h / count;
         Size::new(bg_size.width, height)
     } else {

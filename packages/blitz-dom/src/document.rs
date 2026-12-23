@@ -2,6 +2,7 @@ use crate::NodeTree;
 use crate::animation_snapshot::AnimationSnapshot;
 use crate::events::{DragMode, handle_dom_event};
 use crate::font_metrics::BlitzFontMetricsProvider;
+use crate::inline_box::{InlineSides, edge_box_owner, inline_elements};
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::{ALL_DAMAGE, ONLY_RELAYOUT};
 use crate::mutator::ViewportMut;
@@ -312,6 +313,8 @@ pub struct BaseDocument {
     pub(crate) has_active_animations: bool,
     /// Whether there is a `<canvas>` element in the DOM (so we should re-render every frame)
     pub(crate) has_canvas: bool,
+    /// Inline roots a `-webkit-line-clamp` box has cut.
+    pub(crate) clamped_roots: HashSet<NodeId>,
     /// Whether there are subdocuments that are animating (so we should re-render every frame)
     pub(crate) subdoc_is_animating: bool,
 
@@ -676,6 +679,7 @@ impl BaseDocument {
             has_active_animations: false,
             subdoc_is_animating: false,
             has_canvas: false,
+            clamped_roots: HashSet::new(),
             sub_document_nodes: HashSet::new(),
             iframe_loads: HashMap::new(),
 
@@ -1828,7 +1832,7 @@ impl BaseDocument {
     }
 
     /// Cache a loaded image and apply it to all nodes waiting on it
-    /// (`<img>` elements, `background-image` layers and `mask-image` layers).
+    /// (`<img>` elements, `background-image`, `mask-image` and `border-image` layers).
     fn apply_loaded_image(&mut self, url: &str, image: ImageData) {
         // Get all nodes waiting for this image
         let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
@@ -1859,17 +1863,23 @@ impl BaseDocument {
                 }
                 ImageType::Background(idx)
                 | ImageType::Mask(idx)
-                | ImageType::ShapeOutside(idx) => {
+                | ImageType::ShapeOutside(idx)
+                | ImageType::Border(idx) => {
                     let layer_image = node.element_data_mut().and_then(|el| {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
                             ImageType::ShapeOutside(_) => &mut el.shape_outside_images,
+                            ImageType::Border(_) => &mut el.border_images,
                             ImageType::Image => unreachable!(),
                         };
                         images.get_mut(idx)
                     });
-                    if let Some(Some(layer_image)) = layer_image {
+                    // The style may have moved on to another url while this one loaded
+                    let layer_image = layer_image
+                        .and_then(Option::as_mut)
+                        .filter(|layer_image| layer_image.url.as_str() == url);
+                    if let Some(layer_image) = layer_image {
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
@@ -2779,6 +2789,35 @@ impl BaseDocument {
             - self.viewport_scroll.y;
 
         let mut rects: Vec<BoundingRect> = Vec::new();
+        // With margin, border or padding the rects are the border box's, as in Chrome
+        let base = root_layout.size.width
+            - root_layout.padding.left
+            - root_layout.padding.right
+            - root_layout.border.left
+            - root_layout.border.right;
+        let styles = node.primary_styles()?;
+        let is_decorated = !InlineSides::of(&styles, base).is_zero();
+        if is_decorated {
+            let elements =
+                inline_elements(&self.nodes, inline_root.id, inline_layout, base, |id, _| {
+                    (id == node_id).then_some(())
+                });
+            for element in &elements {
+                for fragment in &element.fragments {
+                    let (y0, y1) = element.block_extent(inline_layout, fragment);
+                    let (x0, x1) = fragment.inline_extent();
+                    let width = f64::from(x1 - x0);
+                    rects.push(BoundingRect {
+                        x: origin_x + f64::from(x0) / scale,
+                        y: origin_y + y0 / scale,
+                        width: width / scale,
+                        height: (y1 - y0) / scale,
+                    });
+                }
+            }
+            return Some(rects);
+        }
+
         for line in layout.lines() {
             let line_metrics = line.metrics();
             // Union all of the target's fragments on this line into a single rect
@@ -2810,6 +2849,18 @@ impl BaseDocument {
                         add(x0, y0, x1, y1);
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {
+                        // A nested span's edge widens its ancestors by its whole margin box
+                        if inline_box.kind.is_span_edge() {
+                            if is_in_target(edge_box_owner(inline_box.id)) {
+                                add(
+                                    f64::from(inline_box.x),
+                                    f64::from(line_metrics.block_min_coord),
+                                    f64::from(inline_box.x + inline_box.width),
+                                    f64::from(line_metrics.block_max_coord),
+                                );
+                            }
+                            continue;
+                        }
                         if !is_in_target(NodeId::from_u64(inline_box.id)) {
                             continue;
                         }
@@ -2909,6 +2960,29 @@ impl BaseDocument {
             builder.push_default(style);
         }
         let mut layout = builder.build(text);
+        layout.break_all_lines(None);
+        layout.align(
+            parley::Alignment::Start,
+            parley::AlignmentOptions::default(),
+        );
+        layout
+    }
+
+    /// Shape `text` unwrapped in `node_id`'s whole text style: text that paint adds to
+    /// an inline layout (the `text-overflow` ellipsis).
+    pub fn layout_block_text(&self, node_id: NodeId, text: &str) -> parley::Layout<TextBrush> {
+        let style = self.nodes[node_id]
+            .primary_styles()
+            .map(|s| crate::stylo_to_parley::style(node_id, &s))
+            .unwrap_or_default();
+        let mut font_ctx = self.font_ctx.lock().unwrap();
+        // Paint holds the document immutably, so this cannot borrow `self.layout_ctx`.
+        let mut layout_ctx = parley::LayoutContext::new();
+        let mut builder =
+            layout_ctx.tree_builder(&mut font_ctx, self.viewport.scale(), true, &style);
+        builder.set_white_space_mode(parley::WhiteSpaceCollapse::Preserve);
+        builder.push_text(text);
+        let (mut layout, _) = builder.build();
         layout.break_all_lines(None);
         layout.align(
             parley::Alignment::Start,

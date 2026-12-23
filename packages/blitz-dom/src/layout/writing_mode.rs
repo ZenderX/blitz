@@ -39,7 +39,7 @@ fn transpose(rect: Rect<f32>) -> Rect<f32> {
 
 /// Physical sides as `flow`'s logical ones: `left`/`right` the inline start/end,
 /// `top`/`bottom` the block start/end.
-fn sides_to_flow<T>(rect: Rect<T>, flow: LayoutFlow) -> Rect<T> {
+pub(super) fn sides_to_flow<T>(rect: Rect<T>, flow: LayoutFlow) -> Rect<T> {
     if !flow.is_vertical() {
         return rect;
     }
@@ -68,7 +68,7 @@ fn sides_to_flow<T>(rect: Rect<T>, flow: LayoutFlow) -> Rect<T> {
 }
 
 /// The inverse of [`sides_to_flow`].
-fn sides_from_flow<T>(rect: Rect<T>, flow: LayoutFlow) -> Rect<T> {
+pub(super) fn sides_from_flow<T>(rect: Rect<T>, flow: LayoutFlow) -> Rect<T> {
     if !flow.is_vertical() {
         return rect;
     }

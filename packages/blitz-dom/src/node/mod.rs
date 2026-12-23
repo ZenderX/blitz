@@ -20,15 +20,16 @@ pub use custom_widget::{
     ComputedStyles, CustomWidgetData, CustomWidgetStatus, ProxyRenderContext, Widget,
 };
 pub use element::{
-    CanvasData, DocumentData, ElementData, ImageData, ImageResourceData, ListItemLayout,
-    ListItemLayoutPosition, Marker, MulticolInfo, RasterImageData, SpecialElementData,
-    SpecialElementType, Status,
+    CanvasData, DocumentData, ElementData, ImageData, ImageResourceData, ImageSlices,
+    ListItemLayout, ListItemLayoutPosition, Marker, MulticolInfo, RasterImageData,
+    SpecialElementData, SpecialElementType, Status,
 };
 pub use node::*;
 pub use resizer::{ResizeAxes, ResizedSize};
 pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};
 #[cfg(feature = "svg")]
 pub use svg::{SvgImageData, SvgIntrinsicDimensions};
+pub(crate) use text::LineClampCut;
 pub use text::{GeneratedTextInputEvent, LineHyphen, TextBrush, TextInputData, TextLayout};
 pub(crate) use writing_mode::combines_text;
 pub use writing_mode::{LayoutFlow, is_upright};

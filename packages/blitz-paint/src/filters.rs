@@ -7,17 +7,29 @@ use style::values::computed::url::ComputedUrl;
 
 use anyrender::filters::{EdgeMode, Filter, FilterEffect};
 
+/// The functions of one list that are drawn; the rest of a longer list is dropped.
+const MAX_FILTERS: usize = 32;
+/// One past [`MAX_FILTERS`] is converted, so a renderer's own limit sees a longer list.
+const CONVERTED_FILTERS: usize = MAX_FILTERS + 1;
+/// Device px. Skia stops near here, and a renderer's blur plan never ends on an infinity.
+const MAX_STD_DEVIATION: f32 = 500.0;
+/// Device px a filter may shift by.
+const MAX_OFFSET: f32 = 16384.0;
+
 /// A `filter`/`backdrop-filter` list as one filter graph, and the region its result
 /// covers when the list references SVG `<filter>` elements (`None` for filter
 /// functions alone, whose output stays where the element paints).
 pub(crate) struct ConvertedFilter {
     pub filter: Filter,
+    /// Device px the whole list reaches past its input: x0 and y0 at most zero.
+    pub reach: Rect,
     pub region: Option<Rect>,
 }
 
 /// Convert a filter list, expanding each `url()` into the primitives of the `<filter>`
 /// it references. `bbox` is the element's border box in device px and `scale` the
-/// device scale, which resolve the referenced filter's region.
+/// device scale, which resolve the referenced filter's region and take every length
+/// from CSS px to device px. `current_color` is the element's `color`.
 ///
 /// A `url()` that does not resolve to a `<filter>` this can draw makes the whole list
 /// `None`: filter-effects-1 ignores the whole chain when a reference is not a filter.
@@ -26,6 +38,7 @@ pub(crate) fn convert_filters(
     doc: &BaseDocument,
     bbox: Rect,
     scale: f64,
+    current_color: &AbsoluteColor,
 ) -> Option<ConvertedFilter> {
     if filters.is_empty() {
         return None;
@@ -33,7 +46,7 @@ pub(crate) fn convert_filters(
 
     let mut effects = Vec::with_capacity(filters.len());
     let mut region: Option<Rect> = None;
-    for filter in filters {
+    for filter in filters.iter().take(CONVERTED_FILTERS) {
         if let StyloFilter::Url(url) = filter {
             let Some(svg_filter) = svg_filter(doc, url, bbox, scale) else {
                 #[cfg(feature = "tracing")]
@@ -43,17 +56,59 @@ pub(crate) fn convert_filters(
             effects.extend(svg_filter.effects);
             region = Some(region.map_or(svg_filter.region, |r| r.union(svg_filter.region)));
         } else {
-            effects.extend(convert_single_filter(filter));
+            effects.extend(convert_single_filter(filter, current_color));
         }
     }
+    for effect in &mut effects {
+        to_device_px(effect, scale as f32);
+    }
+
+    // Each step reaches past what the one before produced, so reaches add up.
+    // `Filter::expansion_rect` takes their union, which cuts a list short.
+    let reach = effects
+        .iter()
+        .map(FilterEffect::expansion_rect)
+        .fold(Rect::ZERO, |sum, step| {
+            Rect::new(
+                sum.x0 + step.x0,
+                sum.y0 + step.y0,
+                sum.x1 + step.x1,
+                sum.y1 + step.y1,
+            )
+        });
 
     Some(ConvertedFilter {
         filter: Filter::linear_list(effects.into_iter()),
+        reach,
         region,
     })
 }
 
-pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect> {
+/// Take an effect's lengths from CSS px to device px, within what can be drawn.
+#[allow(clippy::manual_clamp)] // `clamp` keeps a NaN
+fn to_device_px(effect: &mut FilterEffect, scale: f32) {
+    // `max` first: it turns a NaN into the lower bound
+    let deviation = |v: f32| (v * scale).max(0.0).min(MAX_STD_DEVIATION);
+    let offset = |v: f32| (v * scale).max(-MAX_OFFSET).min(MAX_OFFSET);
+    match effect {
+        FilterEffect::GaussianBlur(blur) => blur.std_deviation = deviation(blur.std_deviation),
+        FilterEffect::DropShadow(shadow) => {
+            shadow.std_deviation = deviation(shadow.std_deviation);
+            shadow.dx = offset(shadow.dx);
+            shadow.dy = offset(shadow.dy);
+        }
+        FilterEffect::Offset(by) => {
+            by.x = f64::from(offset(by.x as f32));
+            by.y = f64::from(offset(by.y as f32));
+        }
+        _ => {}
+    }
+}
+
+fn convert_single_filter(
+    filter: &StyloFilter,
+    current_color: &AbsoluteColor,
+) -> Option<FilterEffect> {
     Some(match filter {
         StyloFilter::Blur(radius) => FilterEffect::blur(radius.px()),
         StyloFilter::Brightness(amount) => FilterEffect::brightness(amount.0),
@@ -68,10 +123,9 @@ pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect
             shadow.horizontal.px(),
             shadow.vertical.px(),
             shadow.blur.px(),
-            // TODO: pass in correct currentColor
             shadow
                 .color
-                .resolve_to_absolute(&AbsoluteColor::BLACK)
+                .resolve_to_absolute(current_color)
                 .as_color_color(),
         ),
         StyloFilter::Url(_) => return None,

@@ -285,22 +285,22 @@ rustc-hash = { workspace = true }
 # Every crate of one fork comes from the same branch: patching only some of a
 # workspace's crates builds two copies that share no types.
 [patch.crates-io]
-stylo = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-stylo_atoms = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-stylo_derive = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-stylo_dom = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-stylo_malloc_size_of = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-stylo_static_prefs = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-stylo_traits = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-selectors = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-servo_arc = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-to_shmem = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
-to_shmem_derive = { git = "https://github.com/ZenderX/stylo.git", branch = "css-gaps" }
+stylo = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+stylo_atoms = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+stylo_derive = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+stylo_dom = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+stylo_malloc_size_of = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+stylo_static_prefs = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+stylo_traits = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+selectors = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+servo_arc = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+to_shmem = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
+to_shmem_derive = { git = "https://github.com/ZenderX/stylo.git", branch = "webkit-text-properties" }
 taffy = { git = "https://github.com/ZenderX/taffy.git", branch = "subgrid" }
-parley = { git = "https://github.com/ZenderX/parley.git", branch = "last-line-align" }
-fontique = { git = "https://github.com/ZenderX/parley.git", branch = "last-line-align" }
-parlance = { git = "https://github.com/ZenderX/parley.git", branch = "last-line-align" }
-parley_data = { git = "https://github.com/ZenderX/parley.git", branch = "last-line-align" }
+parley = { git = "https://github.com/ZenderX/parley.git", branch = "inline-text" }
+fontique = { git = "https://github.com/ZenderX/parley.git", branch = "inline-text" }
+parlance = { git = "https://github.com/ZenderX/parley.git", branch = "inline-text" }
+parley_data = { git = "https://github.com/ZenderX/parley.git", branch = "inline-text" }
 
 # [patch.crates-io]
 # anyrender ={ path = "../anyrender/crates/anyrender" }

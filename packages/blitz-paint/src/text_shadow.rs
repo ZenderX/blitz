@@ -11,7 +11,7 @@ use blitz_dom::node::TextBrush;
 use blitz_dom::{BaseDocument, NodeId};
 use kurbo::{Affine, Point, Rect, Shape as _, Vec2};
 use parley::{Line, PositionedLayoutItem};
-use peniko::Mix;
+use peniko::{Mix, Style};
 use style::properties::ComputedValues;
 
 use crate::color::{Color, ToColorColor as _};
@@ -140,7 +140,11 @@ fn bounds(text: &Scene) -> Option<Rect> {
         .filter_map(|command| match command {
             RenderCommand::GlyphRun(run) => {
                 // Generous: ink leaves the pen position by up to an em, or more in scripts
-                let reach = f64::from(run.font_size) * 2.0;
+                let stroke = match &run.style {
+                    Style::Stroke(stroke) => stroke.width * stroke.miter_limit,
+                    Style::Fill(_) => 0.0,
+                };
+                let reach = f64::from(run.font_size) * 2.0 + stroke;
                 run.glyphs
                     .iter()
                     .map(|glyph| {
@@ -164,7 +168,8 @@ fn bounds(text: &Scene) -> Option<Rect> {
         .reduce(|all, one| all.union(one))
 }
 
-fn recolour(text: &mut Scene, color: Color) {
+/// Paint everything text drawing recorded in `text` in `color`.
+pub(crate) fn recolour(text: &mut Scene, color: Color) {
     for command in &mut text.commands {
         match command {
             RenderCommand::GlyphRun(run) => run.brush = Paint::Solid(color),

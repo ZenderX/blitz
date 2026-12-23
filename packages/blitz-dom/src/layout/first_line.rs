@@ -11,9 +11,9 @@
 //! of line 1.
 //!
 //! The restyling is one span per level of the inline tree (the root and each inline
-//! element), opened as the level opens and closed where line 1's text ends in it. parley
-//! trims the whitespace at a span's edges, so the span wraps all of the level's text up
-//! to that point, whitespace included, as its element's own span does.
+//! element), opened as the level opens and closed where line 1's text ends in it. The
+//! span wraps all of the level's text up to that point, whitespace included, as its
+//! element's own span does.
 
 use blitz_traits::node_id::NodeId;
 use parley::{StyleProperty, TextStyle, TreeBuilder, YieldData};
@@ -97,8 +97,6 @@ impl FirstLineBuild {
         if end > 0 {
             push(builder, &text[..end]);
         }
-        // The span's pending text ends in line 1's last non-whitespace character, or an
-        // inner span's pop committed it, so the pop trims none of it.
         if self.remaining == Some(0)
             && let Some(is_open @ true) = self.levels.last_mut()
         {

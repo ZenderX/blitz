@@ -46,23 +46,31 @@ fn is_plain_clip(clip: &usvg::ClipPath) -> bool {
         )
 }
 
+/// `tree` rendered by resvg into premultiplied RGBA pixels, or `None` for a size it
+/// cannot make. A zero-sized pixmap draws nothing, as the tree would.
+pub(crate) fn rasterise(
+    tree: &usvg::Tree,
+    transform: tiny_skia::Transform,
+    width: u32,
+    height: u32,
+) -> Option<Blob<u8>> {
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    Some(Blob::new(Arc::new(pixmap.take())))
+}
+
 fn draw_rasterised(scene: &mut impl PaintScene, tree: &usvg::Tree, transform: Affine) {
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let (scale_x, scale_y) = (a.hypot(b), c.hypot(d));
     let size = tree.size();
     let width = (f64::from(size.width()) * scale_x).ceil() as u32;
     let height = (f64::from(size.height()) * scale_y).ceil() as u32;
-    // A zero-sized pixmap draws nothing, as the tree would.
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+    let scale = tiny_skia::Transform::from_scale(scale_x as f32, scale_y as f32);
+    let Some(data) = rasterise(tree, scale, width, height) else {
         return;
     };
-    resvg::render(
-        tree,
-        tiny_skia::Transform::from_scale(scale_x as f32, scale_y as f32),
-        &mut pixmap.as_mut(),
-    );
     let image = ImageBrush::new(ImageData {
-        data: Blob::new(Arc::new(pixmap.take())),
+        data,
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::AlphaPremultiplied,
         width,

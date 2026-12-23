@@ -1,4 +1,5 @@
 use crate::Document;
+use crate::inline_box::{InlineSides, inline_elements};
 pub use crate::layout::damage::HoistedPaintChild;
 use crate::layout::damage::HoistedPaintChildren;
 use crate::layout::fixed::{applies_paint_containment, establishes_fixed_containing_block};
@@ -407,6 +408,30 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Whether `contenteditable` makes this element an editing host.
+    pub(crate) fn is_editing_host(&self) -> bool {
+        self.attr(local_name!("contenteditable"))
+            .is_some_and(|value| {
+                ["", "true", "plaintext-only"]
+                    .iter()
+                    .any(|state| value.eq_ignore_ascii_case(state))
+            })
+    }
+
+    /// The used `line-height` in CSS pixels, `normal` being 1.2.
+    pub(crate) fn line_height(&self) -> f32 {
+        use style::values::computed::font::LineHeight;
+
+        self.primary_styles().map_or(0.0, |style| {
+            let font_size = style.clone_font_size().used_size().px();
+            match style.clone_line_height() {
+                LineHeight::Normal => font_size * 1.2,
+                LineHeight::Number(number) => font_size * number.0,
+                LineHeight::Length(length) => length.0.px(),
+            }
+        })
     }
 
     pub fn is_whitespace_node(&self) -> bool {
@@ -1269,15 +1294,13 @@ impl Node {
             return None;
         }
 
-        // Don't hit on visbility:hidden elements
-        if let Some(style) = self.primary_styles() {
-            if matches!(
+        // A hidden box takes no hit itself; a descendant shown again still does
+        let is_hidden = self.primary_styles().is_some_and(|style| {
+            matches!(
                 style.clone_visibility(),
                 Visibility::Hidden | Visibility::Collapse
-            ) {
-                return None;
-            }
-        }
+            )
+        });
 
         // pointer-events:none makes this element transparent to hits, but its
         // descendants are still tested (one may restore pointer-events:auto).
@@ -1349,6 +1372,7 @@ impl Node {
         // wins. Thumb coords are border-box relative (unscrolled).
         if matches_self
             && !is_clipped_out
+            && !is_hidden
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
                 (y - self.scroll_offset().y as f32) as f64,
@@ -1459,11 +1483,11 @@ impl Node {
                 {
                     let style_index = cluster.glyphs().next()?.style_index();
                     let node_id = layout.styles()[style_index].brush.id;
-                    let text_pointer_events_none = self
-                        .with(node_id)
-                        .primary_styles()
-                        .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
-                    if !text_pointer_events_none {
+                    let takes_hit = self.with(node_id).primary_styles().is_none_or(|style| {
+                        style.clone_pointer_events() != PointerEvents::None
+                            && style.clone_visibility() == Visibility::Visible
+                    });
+                    if takes_hit {
                         return Some(HitResult {
                             node_id,
                             x,
@@ -1475,8 +1499,18 @@ impl Node {
             }
         }
 
+        // The padding and border of inline boxes, where no glyph was hit
+        if let Some(node_id) = self.inline_box_at(x, y) {
+            return Some(HitResult {
+                node_id,
+                x,
+                y,
+                is_text: false,
+            });
+        }
+
         // Self (this node)
-        if matches_self && !pointer_events_none {
+        if matches_self && !pointer_events_none && !is_hidden {
             return Some(HitResult {
                 node_id: self.id,
                 x,
@@ -1486,6 +1520,40 @@ impl Node {
         }
 
         None
+    }
+
+    /// The innermost inline element whose border box holds the point, `x` and `y` in CSS
+    /// px of this inline root's content box.
+    fn inline_box_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        use style::computed_values::pointer_events::T as PointerEvents;
+        use style::computed_values::visibility::T as Visibility;
+
+        if !self.flags.is_inline_root() {
+            return None;
+        }
+        let text = self.element_data()?.inline_layout_data.as_ref()?;
+        let layout = self.final_layout();
+        let base = layout.size.width
+            - layout.padding.left
+            - layout.padding.right
+            - layout.border.left
+            - layout.border.right;
+        let elements = inline_elements(self.tree(), self.id, text, base, |_, style| {
+            let takes_hit = style.clone_pointer_events() != PointerEvents::None
+                && style.clone_visibility() == Visibility::Visible
+                && InlineSides::of(style, base).has_box();
+            takes_hit.then_some(())
+        });
+        let scale = text.layout.scale();
+        let (x, y) = (x * scale, f64::from(y * scale));
+        elements.iter().rev().find_map(|element| {
+            let holds = element.fragments.iter().any(|fragment| {
+                let (y0, y1) = element.block_extent(text, fragment);
+                let (x0, x1) = fragment.inline_extent();
+                x >= x0 && x < x1 && y >= y0 && y < y1
+            });
+            holds.then_some(element.node_id)
+        })
     }
 
     /// Whether this is the `<body>` whose overflow the viewport takes, the root element's

@@ -51,12 +51,14 @@ pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
 });
 
 /// Which kind of CSS image layer list (`background-image`, `mask-image`, or the
-/// single `shape-outside` image) to flush from style to dedicated storage on the node.
+/// single `shape-outside` and `border-image-source` images) to flush from style to
+/// dedicated storage on the node.
 #[derive(Clone, Copy, Debug)]
 pub enum ImageLayerKind {
     Background,
     Mask,
     ShapeOutside,
+    Border,
 }
 
 impl ImageLayerKind {
@@ -65,6 +67,7 @@ impl ImageLayerKind {
             Self::Background => ImageType::Background(idx),
             Self::Mask => ImageType::Mask(idx),
             Self::ShapeOutside => ImageType::ShapeOutside(idx),
+            Self::Border => ImageType::Border(idx),
         }
     }
 }
@@ -75,6 +78,7 @@ pub enum ImageType {
     Background(usize),
     Mask(usize),
     ShapeOutside(usize),
+    Border(usize),
 }
 
 /// A point

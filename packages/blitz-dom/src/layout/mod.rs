@@ -18,6 +18,7 @@ use taffy::{
     compute_flexbox_layout, compute_grid_layout, compute_leaf_layout, prelude::*,
 };
 
+pub(crate) mod baseline;
 pub(crate) mod construct;
 pub(crate) mod counter_style;
 pub(crate) mod counters;
@@ -29,6 +30,8 @@ pub(crate) mod fixed;
 pub(crate) mod font_variants;
 pub(crate) mod hyphenation;
 pub(crate) mod inline;
+pub(crate) mod line_clamp;
+pub(crate) mod line_fonts;
 pub(crate) mod list;
 pub(crate) mod multicol;
 pub(crate) mod pass_timing;
@@ -40,6 +43,7 @@ pub(crate) mod sticky;
 #[cfg(feature = "svg")]
 pub(crate) mod svg_source;
 pub(crate) mod table;
+pub(crate) mod table_borders;
 pub(crate) mod table_caption;
 pub(crate) mod writing_mode;
 
@@ -109,20 +113,10 @@ impl BaseDocument {
         let select_label_width = self.select_label_width(dom_node_id(node_id));
         let node = &mut self.nodes[dom_node_id(node_id)];
 
-        let font_styles = node.primary_styles().map(|style| {
-            use style::values::computed::font::LineHeight;
-
-            let font_size = style.clone_font_size().used_size().px();
-            let line_height = match style.clone_line_height() {
-                LineHeight::Normal => font_size * 1.2,
-                LineHeight::Number(num) => font_size * num.0,
-                LineHeight::Length(value) => value.0.px(),
-            };
-
-            (font_size, line_height)
-        });
-        let font_size = font_styles.map(|s| s.0);
-        let resolved_line_height = font_styles.map(|s| s.1);
+        let font_size = node
+            .primary_styles()
+            .map(|style| style.clone_font_size().used_size().px());
+        let resolved_line_height = node.primary_styles().map(|_| node.line_height());
         let image_orientation = node
             .primary_styles()
             .map(|style| style.clone_image_orientation())
@@ -386,6 +380,10 @@ impl BaseDocument {
                         .min(output.size.height);
 
                     return output;
+                }
+
+                if let Some(lines) = line_clamp::clamped_lines(node) {
+                    return self.compute_line_clamp_layout(node_id, inputs, lines);
                 }
 
                 if node.flags.is_inline_root() {

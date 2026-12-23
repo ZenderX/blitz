@@ -1,31 +1,40 @@
-//! `position: sticky` boxes whose scroll container is the viewport.
+//! `position: sticky` boxes.
 //!
 //! `stylo_taffy` lays a sticky box out in flow, as a `position: relative` one with no
 //! inset offset. After the main layout and rounding, this pass shifts each sticky box
-//! toward its insets, measured from the viewport's current scroll, and stops it at the
-//! edge of its containing block. The shift is added to the box's `final_layout` location,
-//! the one field that painting, hit-testing and `absolute_position` all read, so none of
-//! them know about sticky.
+//! toward its insets, measured from the current scroll of its nearest scroll container
+//! (or of the viewport), and stops it at the edge of its containing block. The shift is
+//! added to the box's `final_layout` location, the one field that painting, hit-testing
+//! and `absolute_position` all read, so none of them know about sticky.
+//!
+//! As in Chrome, the insets are measured from the scroll container's padding box less its
+//! padding, and a child of that container may move over all of its scrolled content.
 //!
 //! The in-flow position is never stored: the device-grid rounding rewrites every `final_layout` from
 //! `unrounded_layout` on each `resolve_layout`, so the pass always starts from it and a
 //! scroll, which sets no damage, is picked up by the next `resolve`.
 //!
-//! A sticky box inside a scroll container other than the viewport keeps its in-flow
-//! position: the scroll offset of such a container is not tracked here. Boxes placed by an
-//! ancestor's sticky shift move with it, because ancestors are shifted first, except a
-//! fixed box whose containing block is the viewport, which is shifted back.
+//! Table rows and row groups are no layout boxes: a sticky one moves the cells which start
+//! in its rows, and `TableContext` records the move for the row backgrounds and borders.
+//!
+//! Boxes placed by an ancestor's sticky shift move with it, because ancestors are shifted
+//! first, except a fixed box whose containing block is the viewport, which is shifted back.
 //!
 //! The root element's `overflow`, and the `<body>`'s when the root's is `visible`, belongs
 //! to the viewport: neither makes its descendants' scroll container something else.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::layout::device_grid::round_to_device;
-use crate::node::Node;
+use crate::layout::fixed::{establishes_fixed_containing_block, is_fixed_positioned};
+use crate::layout::table::{StickyRows, TableContext};
+use crate::node::{Node, SpecialElementData};
 use crate::{BaseDocument, NodeId};
-use markup5ever::local_name;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::values::computed::{Length, LengthPercentage, Overflow, Percentage};
 use style::values::generics::position::Inset;
+use style::values::specified::box_::DisplayInside;
 
 /// A box's extent along one axis in document space, with what bounds its shift.
 struct Axis {
@@ -37,7 +46,7 @@ struct Axis {
     /// The containing block's content box.
     container_start: f32,
     container_end: f32,
-    /// The viewport.
+    /// The scroll container, or the viewport.
     port_start: f32,
     port_end: f32,
     inset_start: Option<f32>,
@@ -78,6 +87,15 @@ fn clips_overflow(overflow: Overflow) -> bool {
     )
 }
 
+/// A rect in document space.
+#[derive(Clone, Copy)]
+struct Extent {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
 /// An inset in px, or `None` for `auto`. Anchor positioning is not enabled.
 fn resolve_inset(inset: &Inset<Percentage, LengthPercentage>, basis: f32) -> Option<f32> {
     match inset {
@@ -107,28 +125,16 @@ impl BaseDocument {
     /// from its in-flow position. A fixed box inside a shifted one gets the shifts carried
     /// since its nearest fixed ancestor back, if its containing block is the viewport.
     pub(crate) fn layout_sticky_boxes(&mut self) {
-        let root = self.root_element();
-        let root_id = root.id;
-        // With a visible root overflow, the `<body>` child's overflow belongs to the
-        // viewport too (CSS Overflow 3), so body is not a scroll container.
-        let body_overflow_is_propagated = !is_scroll_container(root);
-
         // Pre-order, so a box is placed after its ancestors and before its descendants,
         // which measure from where it ends up.
-        let mut stack = vec![(root_id, false, taffy::Point::ZERO)];
-        while let Some((id, is_in_scroll_container, carried_shift)) = stack.pop() {
+        let mut stack = vec![(self.root_element().id, taffy::Point::ZERO)];
+        while let Some((id, carried_shift)) = stack.pop() {
             let Some(node) = self.nodes.get(id) else {
                 continue;
             };
             let position = node.primary_styles().map(|style| style.clone_position());
             let child_shift = match position {
-                Some(Position::Sticky) if !is_in_scroll_container => {
-                    let shift = self.layout_sticky_box(id);
-                    taffy::Point {
-                        x: carried_shift.x + shift.x,
-                        y: carried_shift.y + shift.y,
-                    }
-                }
+                Some(Position::Sticky) => add(carried_shift, self.layout_sticky_box(id)),
                 Some(Position::Fixed) => {
                     if carried_shift != taffy::Point::ZERO {
                         self.cancel_sticky_shift(id, carried_shift);
@@ -138,23 +144,145 @@ impl BaseDocument {
                 _ => carried_shift,
             };
 
-            let node = &self.nodes[id];
-            if let Some(children) = node.layout_children.borrow().as_ref() {
-                // The root element's overflow belongs to the viewport.
-                let is_viewport_overflow = id == root_id
-                    || (body_overflow_is_propagated
-                        && node.parent == Some(root_id)
-                        && node.data.is_element_with_tag_name(&local_name!("body")));
-                let is_child_in_scroll_container =
-                    is_in_scroll_container || (!is_viewport_overflow && is_scroll_container(node));
-                stack.extend(
-                    children
-                        .iter()
-                        .rev()
-                        .map(|&child| (child, is_child_in_scroll_container, child_shift)),
-                );
+            let row_shifts = self.layout_sticky_rows(id);
+            if let Some(children) = self.nodes[id].layout_children.borrow().as_ref() {
+                stack.extend(children.iter().rev().map(|&child| {
+                    let row_shift = row_shifts.get(&child);
+                    let shift = row_shift.map_or(child_shift, |&row| add(child_shift, row));
+                    (child, shift)
+                }));
             }
         }
+    }
+
+    /// The nearest scroll container of a box whose layout parent is `from`, or `None` for
+    /// the viewport. A fixed box leaves the scrollers between it and its containing block.
+    fn scroll_container_from(&self, from: NodeId) -> Option<NodeId> {
+        let mut current = Some(from);
+        while let Some(id) = current {
+            let node = &self.nodes[id];
+            if is_scroll_container(node)
+                && id != self.root_element().id
+                && !node.is_overflow_propagated_body()
+            {
+                return Some(id);
+            }
+            current = node.layout_parent.get();
+            if is_fixed_positioned(node) {
+                while let Some(id) = current {
+                    if establishes_fixed_containing_block(&self.nodes[id]) {
+                        break;
+                    }
+                    current = self.nodes[id].layout_parent.get();
+                }
+            }
+        }
+        None
+    }
+
+    /// The distance the insets of `styled` move `border_box`, which lies in `parent`.
+    /// `containing_block` is in document space, as `border_box` is.
+    fn sticky_shift(
+        &self,
+        styled: NodeId,
+        parent: NodeId,
+        border_box: Extent,
+        margin: taffy::Rect<f32>,
+        mut containing_block: Extent,
+    ) -> taffy::Point<f32> {
+        let Some(style) = self.nodes[styled].primary_styles() else {
+            return taffy::Point::ZERO;
+        };
+        let position = style.get_position();
+        if [
+            &position.top,
+            &position.bottom,
+            &position.left,
+            &position.right,
+        ]
+        .iter()
+        .all(|inset| matches!(inset, Inset::Auto))
+        {
+            return taffy::Point::ZERO;
+        }
+
+        let scroller = self.scroll_container_from(parent);
+        let port = match scroller {
+            Some(id) => {
+                let layout = self.nodes[id].final_layout();
+                let scroll = self.nodes[id].scroll_offset();
+                let content = content_box(self.final_origin(id), layout);
+                if id == parent {
+                    // The containing block of the scroller's children is all it scrolls
+                    containing_block = Extent {
+                        width: content.width + layout.scroll_width(),
+                        height: content.height + layout.scroll_height(),
+                        ..content
+                    };
+                }
+                Extent {
+                    x: content.x + scroll.x as f32,
+                    y: content.y + scroll.y as f32,
+                    ..content
+                }
+            }
+            None => {
+                let size = self.stylist.device().au_viewport_size();
+                let scroll = self.viewport_scroll();
+                Extent {
+                    x: scroll.x as f32,
+                    y: scroll.y as f32,
+                    width: size.width.to_f32_px(),
+                    height: size.height.to_f32_px(),
+                }
+            }
+        };
+
+        let horizontal = Axis {
+            start: border_box.x,
+            size: border_box.width,
+            margin_start: margin.left,
+            margin_end: margin.right,
+            container_start: containing_block.x,
+            container_end: containing_block.x + containing_block.width,
+            port_start: port.x,
+            port_end: port.x + port.width,
+            inset_start: resolve_inset(&position.left, port.width),
+            inset_end: resolve_inset(&position.right, port.width),
+        };
+        let vertical = Axis {
+            start: border_box.y,
+            size: border_box.height,
+            margin_start: margin.top,
+            margin_end: margin.bottom,
+            container_start: containing_block.y,
+            container_end: containing_block.y + containing_block.height,
+            port_start: port.y,
+            port_end: port.y + port.height,
+            inset_start: resolve_inset(&position.top, port.height),
+            inset_end: resolve_inset(&position.bottom, port.height),
+        };
+
+        let scale = self.viewport.scale();
+        taffy::Point {
+            x: horizontal.offset(scale),
+            y: vertical.offset(scale),
+        }
+    }
+
+    /// The content box of `parent`, or of its grid when `parent` is a captioned table.
+    fn containing_block_of(&self, parent: NodeId, is_table_part: bool) -> Extent {
+        let node = &self.nodes[parent];
+        let mut layout = *node.final_layout();
+        let mut origin = self.final_origin(parent);
+        if is_table_part
+            && let Some(table) = table_context(node)
+            && let Some((offset, size)) = *table.grid_box.borrow()
+        {
+            origin = add(origin, offset);
+            layout.size = size;
+        }
+        content_box(origin, &layout)
     }
 
     /// Shift a sticky box toward its insets; returns the shift.
@@ -163,79 +291,172 @@ impl BaseDocument {
             return taffy::Point::ZERO;
         };
 
-        let viewport = self.stylist.device().au_viewport_size();
-        let (port_width, port_height) = (viewport.width.to_f32_px(), viewport.height.to_f32_px());
-        let scale = self.viewport.scale();
-        let scroll = self.viewport_scroll();
-        let (port_left, port_top) = (scroll.x as f32, scroll.y as f32);
-
-        let node = &self.nodes[id];
-        let Some(style) = node.primary_styles() else {
-            return taffy::Point::ZERO;
-        };
-        let position = style.get_position();
-        let top = resolve_inset(&position.top, port_height);
-        let bottom = resolve_inset(&position.bottom, port_height);
-        let left = resolve_inset(&position.left, port_width);
-        let right = resolve_inset(&position.right, port_width);
-        drop(style);
-        if top.is_none() && bottom.is_none() && left.is_none() && right.is_none() {
-            return taffy::Point::ZERO;
-        }
-
-        let layout = node.final_layout();
+        let layout = *self.nodes[id].final_layout();
         let origin = self.final_origin(id);
-
-        let parent = self.nodes[parent_id].final_layout();
-        let parent_origin = self.final_origin(parent_id);
-        let container_left = parent_origin.x + parent.border.left + parent.padding.left;
-        let container_top = parent_origin.y + parent.border.top + parent.padding.top;
-        let container_width = parent.size.width
-            - parent.border.left
-            - parent.border.right
-            - parent.padding.left
-            - parent.padding.right
-            - parent.scrollbar_size.width;
-        let container_height = parent.size.height
-            - parent.border.top
-            - parent.border.bottom
-            - parent.padding.top
-            - parent.padding.bottom
-            - parent.scrollbar_size.height;
-
-        let horizontal = Axis {
-            start: origin.x,
-            size: layout.size.width,
-            margin_start: layout.margin.left,
-            margin_end: layout.margin.right,
-            container_start: container_left,
-            container_end: container_left + container_width,
-            port_start: port_left,
-            port_end: port_left + port_width,
-            inset_start: left,
-            inset_end: right,
+        let border_box = Extent {
+            x: origin.x,
+            y: origin.y,
+            width: layout.size.width,
+            height: layout.size.height,
         };
-        let vertical = Axis {
-            start: origin.y,
-            size: layout.size.height,
-            margin_start: layout.margin.top,
-            margin_end: layout.margin.bottom,
-            container_start: container_top,
-            container_end: container_top + container_height,
-            port_start: port_top,
-            port_end: port_top + port_height,
-            inset_start: top,
-            inset_end: bottom,
-        };
+        // A table's other layout children are its captions
+        let is_cell = table_context(&self.nodes[parent_id]).is_some()
+            && self.nodes[id]
+                .primary_styles()
+                .is_some_and(|style| style.clone_display().inside() == DisplayInside::TableCell);
+        let containing_block = self.containing_block_of(parent_id, is_cell);
 
-        let shift = taffy::Point {
-            x: horizontal.offset(scale),
-            y: vertical.offset(scale),
-        };
+        let shift = self.sticky_shift(id, parent_id, border_box, layout.margin, containing_block);
+        if shift != taffy::Point::ZERO {
+            self.shift_box(id, shift);
+            if is_cell && let Some(table) = table_context(&self.nodes[parent_id]) {
+                table.sticky.borrow_mut().cells.insert(id);
+            }
+        }
+        shift
+    }
+
+    fn shift_box(&mut self, id: NodeId, shift: taffy::Point<f32>) {
         let location = &mut self.nodes[id].final_layout_mut().location;
         location.x += shift.x;
         location.y += shift.y;
-        shift
+        // Hit-testing prunes on stored overflow, which no scroll recomputes
+        self.widen_ancestors_to(id);
+    }
+
+    /// Shift the cells of a table's sticky row groups, then of its sticky rows; returns
+    /// what each moved cell was shifted by.
+    fn layout_sticky_rows(&mut self, table_id: NodeId) -> HashMap<NodeId, taffy::Point<f32>> {
+        let Some(table) = table_context(&self.nodes[table_id]).cloned() else {
+            return HashMap::new();
+        };
+        // Forget the last pass: the cells are back in flow
+        *table.sticky.borrow_mut() = StickyRows::default();
+        let is_sticky = |id: NodeId| {
+            self.nodes[id]
+                .primary_styles()
+                .is_some_and(|style| style.clone_position() == Position::Sticky)
+        };
+
+        // Runs of rows which move together: each sticky group, then each sticky row
+        let mut runs: Vec<(NodeId, std::ops::Range<usize>)> = Vec::new();
+        let mut start = 0;
+        for rows in table.rows.chunk_by(|a, b| a.group == b.group) {
+            let end = start + rows.len();
+            if let Some(group) = rows[0].group.filter(|&group| is_sticky(group)) {
+                runs.push((group, start..end));
+            }
+            start = end;
+        }
+        for (index, row) in table.rows.iter().enumerate() {
+            if is_sticky(row.node_id) {
+                runs.push((row.node_id, index..index + 1));
+            }
+        }
+        if runs.is_empty() {
+            return HashMap::new();
+        }
+
+        let mut cells_by_row = vec![Vec::new(); table.rows.len()];
+        for cell in &table.cells {
+            if let Some(row) = cells_by_row.get_mut(cell.rows().0) {
+                row.push((cell.node_id, cell.rows().1 - cell.rows().0));
+            }
+        }
+
+        let containing_block = self.containing_block_of(table_id, true);
+        let table_origin = self.final_origin(table_id);
+        let mut row_shifts = vec![taffy::Point::ZERO; table.rows.len()];
+        for (styled, rows) in runs {
+            let cells = cells_by_row[rows.clone()].iter().flatten();
+            // A spanning cell is taller than its row
+            let is_single_row = rows.len() == 1 && cells.clone().any(|&(_, span)| span == 1);
+            let Some(bounds) = cells
+                .filter(|&&(_, span)| !is_single_row || span == 1)
+                .map(|&(cell, _)| {
+                    let layout = self.nodes[cell].final_layout();
+                    taffy::Rect {
+                        left: layout.location.x,
+                        right: layout.location.x + layout.size.width,
+                        top: layout.location.y,
+                        bottom: layout.location.y + layout.size.height,
+                    }
+                })
+                .reduce(|a, b| taffy::Rect {
+                    left: a.left.min(b.left),
+                    right: a.right.max(b.right),
+                    top: a.top.min(b.top),
+                    bottom: a.bottom.max(b.bottom),
+                })
+            else {
+                continue;
+            };
+            let border_box = Extent {
+                x: table_origin.x + bounds.left,
+                y: table_origin.y + bounds.top,
+                width: bounds.right - bounds.left,
+                height: bounds.bottom - bounds.top,
+            };
+            let margin = taffy::Rect::ZERO;
+            let shift = self.sticky_shift(styled, table_id, border_box, margin, containing_block);
+            if shift == taffy::Point::ZERO {
+                continue;
+            }
+            for index in rows {
+                row_shifts[index] = add(row_shifts[index], shift);
+                for &(cell, _) in &cells_by_row[index] {
+                    self.shift_box(cell, shift);
+                }
+            }
+        }
+
+        let mut moved = HashMap::new();
+        let mut sticky = table.sticky.borrow_mut();
+        for (cells, &shift) in cells_by_row.iter().zip(&row_shifts) {
+            if shift != taffy::Point::ZERO {
+                moved.extend(cells.iter().map(|&(cell, _)| (cell, shift)));
+            }
+        }
+        sticky.cells.extend(moved.keys().copied());
+        sticky.rows = row_shifts;
+        moved
+    }
+}
+
+fn add(a: taffy::Point<f32>, b: taffy::Point<f32>) -> taffy::Point<f32> {
+    taffy::Point {
+        x: a.x + b.x,
+        y: a.y + b.y,
+    }
+}
+
+fn table_context(node: &Node) -> Option<&Arc<TableContext>> {
+    match &node.element_data()?.special_data {
+        SpecialElementData::TableRoot(table) => Some(table),
+        _ => None,
+    }
+}
+
+/// The content box of a box whose border box starts at `origin`.
+fn content_box(origin: taffy::Point<f32>, layout: &taffy::Layout) -> Extent {
+    let (border, padding) = (layout.border, layout.padding);
+    let width = layout.size.width
+        - border.left
+        - border.right
+        - padding.left
+        - padding.right
+        - layout.scrollbar_size.width;
+    let height = layout.size.height
+        - border.top
+        - border.bottom
+        - padding.top
+        - padding.bottom
+        - layout.scrollbar_size.height;
+    Extent {
+        x: origin.x + border.left + padding.left,
+        y: origin.y + border.top + padding.top,
+        width: width.max(0.0),
+        height: height.max(0.0),
     }
 }
 
@@ -386,11 +607,54 @@ mod tests {
         assert_eq!(position(&doc, sticky), (0.0, 100.0));
     }
 
+    fn scroll_container_to(doc: &mut BaseDocument, container: NodeId, y: f64) {
+        *doc.nodes[container].scroll_offset_mut() = Point { x: 0.0, y };
+        doc.resolve(0.0);
+    }
+
+    fn parent_of(doc: &BaseDocument, id: NodeId) -> NodeId {
+        doc.nodes[id].parent.expect("parent")
+    }
+
+    /// `overflow: hidden` is a scroll container too, so the viewport scroll is not the
+    /// box's to stick against.
     #[test]
-    fn a_sticky_box_in_an_inner_scroll_container_keeps_its_flow_position() {
-        let (mut doc, sticky) = layout(0, "overflow:hidden", "top:0");
+    fn a_box_in_an_inner_scroller_follows_that_scroller_alone() {
+        let (mut doc, sticky) = layout(50, "overflow:hidden;height:100px", "top:10px");
+        let section = parent_of(&doc, sticky);
+        append_child(&mut doc, section, "display:block;height:500px");
+        scroll_to(&mut doc, 0.0, 20.0);
+        assert_eq!(position(&doc, sticky), (0.0, 150.0), "in flow");
+
+        scroll_container_to(&mut doc, section, 60.0);
+        assert_eq!(
+            position(&doc, sticky),
+            (0.0, 110.0),
+            "scroller's top + inset"
+        );
+    }
+
+    #[test]
+    fn a_child_of_the_scroller_sticks_over_all_its_scrolled_content() {
+        let (mut doc, lead) = layout(0, "overflow:auto;height:100px", "position:static");
+        let section = parent_of(&doc, lead);
+        let sticky = append_child(
+            &mut doc,
+            section,
+            "display:block;position:sticky;top:0;height:20px;width:20px",
+        );
+        append_child(&mut doc, section, "display:block;height:500px");
+        scroll_container_to(&mut doc, section, 400.0);
+        // `absolute_position` takes the scroller's offset off
+        assert_eq!(position(&doc, sticky), (0.0, 100.0), "the scroller's top");
+        assert_eq!(doc.hit(5.0, 105.0).map(|hit| hit.node_id), Some(sticky));
+    }
+
+    #[test]
+    fn overflow_clip_is_no_scroll_container() {
+        let (mut doc, sticky) = layout(0, "overflow:clip", "top:0");
         scroll_to(&mut doc, 0.0, 250.0);
-        assert_eq!(position(&doc, sticky), (0.0, 100.0));
+        assert_eq!(position(&doc, sticky), (0.0, 250.0));
     }
 
     #[test]
@@ -404,7 +668,11 @@ mod tests {
     fn body_is_a_scroll_container_when_the_root_clips_too() {
         let (mut doc, sticky) = layout_with("overflow:hidden", "overflow:hidden", 0, "", "top:0");
         scroll_to(&mut doc, 0.0, 250.0);
-        assert_eq!(position(&doc, sticky), (0.0, 100.0), "stays in flow");
+        assert_eq!(
+            position(&doc, sticky),
+            (0.0, 100.0),
+            "body never scrolls here"
+        );
     }
 
     /// Append `<div style="{style}">` to `parent` and lay out again.
