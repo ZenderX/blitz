@@ -16,7 +16,7 @@ use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
 use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
-use crate::layers::LayerManager;
+use crate::layers::{ISOLATION_ALPHA, LayerManager, blend_mode};
 use crate::sizing::compute_object_fit;
 use crate::text::DrawTextContext;
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
@@ -28,6 +28,7 @@ use blitz_dom::node::{
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
 
+use style::computed_values::mix_blend_mode::T as MixBlendMode;
 use style::values::computed::{BorderCornerRadius, ColorOrAuto};
 use style::{
     dom::TElement,
@@ -44,7 +45,7 @@ use style::{
 
 use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use parley::{Cursor, Selection};
-use peniko::{self, Fill, ImageData, ImageSampler};
+use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::values::generics::color::GenericColor;
 use taffy::Layout;
 
@@ -411,7 +412,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             x: -self.initial_x,
             y: -self.initial_y,
         }) * transform;
-        let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(border_box));
+        // Shadows are no part of the scrollable overflow, but a box scrolled out still casts
+        let shadow_extent = crate::text_shadow::extent(&styles, self.scale);
+        let screen_bbox = screen_transform.transform_rect_bbox(
+            overflow
+                .union(border_box)
+                .inflate(shadow_extent, shadow_extent),
+        );
 
         let has_released_box = node
             .stacking_context
@@ -473,14 +480,43 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
         clip_path_for_layer.apply_affine(Affine::scale(self.scale));
 
-        cx.draw_outline(scene);
-        cx.draw_outset_box_shadow(scene);
-
         // A group cannot be left from inside, so one a box is released through opens outside
         // the clips around it, which are re-applied inside it for its other content.
         let released_group_clip = enclosing_clip.filter(|_| {
             has_released_box && !is_fixed_containing_block && node.paints_in_group_layer()
         });
+
+        // The blend group holds everything the box paints, outline and shadows included.
+        // The root element is the page group itself, over the canvas it colours.
+        let blend_group = if is_root_element {
+            None
+        } else if effects.mix_blend_mode != MixBlendMode::Normal {
+            Some((blend_mode(effects.mix_blend_mode), 1.0))
+        } else {
+            node.isolates_blended_content()
+                .then_some((BlendMode::default(), ISOLATION_ALPHA))
+        };
+        let blend_layer_pushed = blend_group.is_some_and(|(blend, alpha)| {
+            if let Some(released_group_clip) = released_group_clip {
+                released_group_clip.step_out(scene);
+            }
+            let origin = Vec2::new(self.initial_x, self.initial_y);
+            let pushed = self.layer_manager.maybe_push_blend_layer(
+                scene,
+                blend,
+                alpha,
+                Affine::IDENTITY,
+                &(released_clip_rect + origin),
+            );
+            if let Some(released_group_clip) = released_group_clip {
+                released_group_clip.step_back_in(scene);
+            }
+            pushed
+        });
+
+        cx.draw_outline(scene);
+        cx.draw_outset_box_shadow(scene);
+
         if let Some(released_group_clip) = released_group_clip {
             released_group_clip.step_out(scene);
         }
@@ -536,7 +572,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 } else {
                     border_box
                 };
-                let mut effect_layer_clip = group_box;
+                // The group holds its text's shadows too
+                let mut effect_layer_clip = group_box.inflate(shadow_extent, shadow_extent);
                 effect_layer_clip.x0 += filter_expansion_area.x0;
                 effect_layer_clip.y0 += filter_expansion_area.y0;
                 effect_layer_clip.x1 += filter_expansion_area.x1;
@@ -635,8 +672,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         );
                         // A released child cannot leave a group layer or its containing block's
                         // clip; of the clips around a group only the re-applied ones are open here.
-                        let has_group_layer =
-                            has_clip_path || mask_layer_pushed || has_effect_layer;
+                        let has_group_layer = blend_layer_pushed
+                            || has_clip_path
+                            || mask_layer_pushed
+                            || has_effect_layer;
                         let enclosing_clip = if has_group_layer {
                             released_group_clip
                         } else {
@@ -707,6 +746,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         if let Some(released_group_clip) = released_group_clip {
             released_group_clip.step_back_in(scene);
+        }
+
+        if blend_layer_pushed {
+            if let Some(released_group_clip) = released_group_clip {
+                released_group_clip.step_out(scene);
+            }
+            self.layer_manager.maybe_pop_layer(scene, true);
+            if let Some(released_group_clip) = released_group_clip {
+                released_group_clip.step_back_in(scene);
+            }
         }
     }
 
@@ -1077,8 +1126,54 @@ impl ElementCx<'_, '_> {
                 );
             }
 
-            // Render text
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+
+            // Shadows of all the text, under all of it
+            let local_origin = self.transform.inverse() * transform;
+            crate::text_shadow::draw_text_shadows(
+                scene,
+                self.context.dom,
+                text_layout.layout.lines(),
+                self.transform,
+                self.scale,
+                |shadow, nodes| {
+                    let line_transform = |line: &parley::Line<'_, TextBrush>| {
+                        crate::vertical_text::line_transform(flow, content, line)
+                            .map_or(local_origin, |line_transform| local_origin * line_transform)
+                    };
+                    draw_text_context.only_nodes.extend_from_slice(nodes);
+                    crate::text::stroke_text(
+                        shadow,
+                        text_layout.layout.lines(),
+                        self.context.dom,
+                        &line_transform,
+                        self.scale,
+                        self.node.id,
+                        first_line.as_deref(),
+                        &mut draw_text_context,
+                        vertical_flow,
+                    );
+                    draw_text_context.only_nodes.clear();
+                    crate::text_marks::draw_line_hyphens(
+                        shadow,
+                        text_layout,
+                        self.context.dom,
+                        &line_transform,
+                        self.scale,
+                        nodes,
+                    );
+                    crate::text_marks::draw_emphasis_marks(
+                        shadow,
+                        text_layout,
+                        self.context.dom,
+                        &line_transform,
+                        self.scale,
+                        nodes,
+                    );
+                },
+            );
+
+            // Render text
             crate::text::stroke_text(
                 scene,
                 text_layout.layout.lines(),
@@ -1096,6 +1191,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 &line_transform,
                 self.scale,
+                &[],
             );
             crate::text_marks::draw_emphasis_marks(
                 scene,
@@ -1103,6 +1199,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 &line_transform,
                 self.scale,
+                &[],
             );
         }
     }
@@ -1214,21 +1311,54 @@ impl ElementCx<'_, '_> {
                 &self.frame.content_box,
                 None,
                 None,
-                |scene| {
-                    crate::text::stroke_text(
-                        scene,
-                        layout.lines(),
-                        dom,
-                        &|_| transform,
-                        self.scale,
-                        self.node.id,
-                        None,
-                        &mut self.context.draw_text_context.borrow_mut(),
-                        None,
-                    );
-                },
+                |scene| self.draw_control_text(scene, layout, transform),
             );
         }
+    }
+
+    /// Text laid out apart from an inline formatting context, and its shadows.
+    fn draw_control_text(
+        &self,
+        scene: &mut impl PaintScene,
+        layout: &parley::Layout<TextBrush>,
+        transform: Affine,
+    ) {
+        let dom = self.context.dom;
+        let context = &mut *self.context.draw_text_context.borrow_mut();
+        let local_origin = self.transform.inverse() * transform;
+        crate::text_shadow::draw_text_shadows(
+            scene,
+            dom,
+            layout.lines(),
+            self.transform,
+            self.scale,
+            |shadow, nodes| {
+                context.only_nodes.extend_from_slice(nodes);
+                crate::text::stroke_text(
+                    shadow,
+                    layout.lines(),
+                    dom,
+                    &|_| local_origin,
+                    self.scale,
+                    self.node.id,
+                    None,
+                    context,
+                    None,
+                );
+                context.only_nodes.clear();
+            },
+        );
+        crate::text::stroke_text(
+            scene,
+            layout.lines(),
+            dom,
+            &|_| transform,
+            self.scale,
+            self.node.id,
+            None,
+            context,
+            None,
+        );
     }
 
     fn draw_marker(&self, scene: &mut impl PaintScene, pos: Point) {
@@ -1266,18 +1396,7 @@ impl ElementCx<'_, '_> {
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
-            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
-            crate::text::stroke_text(
-                scene,
-                layout.lines(),
-                self.context.dom,
-                &|_| transform,
-                self.scale,
-                self.node.id,
-                None,
-                &mut draw_text_context,
-                None,
-            );
+            self.draw_control_text(scene, layout, transform);
         }
     }
 

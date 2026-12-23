@@ -1,10 +1,11 @@
 use super::{ElementCx, PhysicalTracks, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
+use crate::layers::{ISOLATION_ALPHA, background_blend_mode};
 use anyrender::PaintScene;
 use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
 use kurbo::{self, Affine, BezPath, Point, Rect, Shape, Size, Vec2};
-use peniko::{self, Fill};
+use peniko::{self, BlendMode, Fill};
 use style::{
     properties::{
         generated::longhands::{
@@ -150,6 +151,19 @@ impl ElementCx<'_, '_> {
             (*get_cyclic(&bg_styles.background_clip.0, layer_count - 1)).into();
         let background_clip_path = self.box_path(background_clip);
 
+        // Background layers blend with each other and the colour only, never the backdrop
+        let blends = &bg_styles.background_blend_mode.0;
+        let isolated = (0..layer_count).any(|idx| {
+            background_blend_mode(*get_cyclic(blends, idx)).is_some()
+                && !matches!(bg_styles.background_image.0[idx], GenericImage::None)
+        }) && self.context.layer_manager.maybe_push_blend_layer(
+            scene,
+            BlendMode::default(),
+            ISOLATION_ALPHA,
+            self.transform,
+            &self.frame.border_box_path(),
+        );
+
         // Draw background color (if any)
         self.draw_solid_bg(scene, &background_clip_path);
 
@@ -163,19 +177,29 @@ impl ElementCx<'_, '_> {
                 None => self.box_path(layer.clip),
             };
 
-            self.context.layer_manager.maybe_with_layer(
-                scene,
-                true,
-                1.0,
-                self.transform,
-                &background_clip_path,
-                None,
-                None,
-                |scene| {
-                    self.draw_image_layer(scene, &layer);
-                },
-            );
+            let blend = background_blend_mode(*get_cyclic(blends, idx)).filter(|_| isolated);
+            let pushed = match blend {
+                Some(blend) => self.context.layer_manager.maybe_push_blend_layer(
+                    scene,
+                    blend,
+                    1.0,
+                    self.transform,
+                    &background_clip_path,
+                ),
+                None => self.context.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    1.0,
+                    self.transform,
+                    &background_clip_path,
+                    None,
+                    None,
+                ),
+            };
+            self.draw_image_layer(scene, &layer);
+            self.context.layer_manager.maybe_pop_layer(scene, pushed);
         }
+        self.context.layer_manager.maybe_pop_layer(scene, isolated);
     }
 
     /// The path of the given CSS box model box for this element

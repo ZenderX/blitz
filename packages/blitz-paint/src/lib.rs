@@ -16,6 +16,7 @@ mod sizing;
 mod svg;
 mod text;
 mod text_marks;
+mod text_shadow;
 mod vertical_text;
 mod view_transition;
 

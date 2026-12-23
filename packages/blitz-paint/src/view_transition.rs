@@ -13,17 +13,13 @@
 use blitz_dom::node::RasterImageData;
 use blitz_dom::{CapturedGeometry, NodeId, ViewTransitionCapture, ViewTransitionGroupStyles};
 use kurbo::{Affine, Rect, Vec2};
-use peniko::{BlendMode, Compose, Mix};
+use peniko::Mix;
 use style::computed_values::isolation::T as Isolation;
-use style::computed_values::mix_blend_mode::T as MixBlendMode;
 use style::properties::ComputedValues;
 use style::values::computed::{CSSPixelLength, Size};
 
+use crate::layers::{ISOLATION_ALPHA, blend_mode};
 use crate::render::BlitzDomPainter;
-
-/// An opacity just below 1.0, so the renderer keeps the image pair's isolation layer
-/// as its own buffer (see `render::mask`).
-const ISOLATION_ALPHA: f32 = 1.0 - f32::EPSILON;
 
 /// Large enough that a snapshot of an element outside the viewport is not culled.
 const SNAPSHOT_CLIP: Rect = Rect::new(-1.0e9, -1.0e9, 1.0e9, 1.0e9);
@@ -230,29 +226,4 @@ fn snapshot_brush(image: &RasterImageData) -> peniko::ImageBrush {
             alpha: 1.0,
         },
     }
-}
-
-/// `mix-blend-mode` as a blend mode (compositing-1 §10): `plus-lighter` is a
-/// Porter-Duff operator, every other value a mix over source-over.
-fn blend_mode(mode: MixBlendMode) -> BlendMode {
-    let mix = match mode {
-        MixBlendMode::PlusLighter => return BlendMode::new(Mix::Normal, Compose::PlusLighter),
-        MixBlendMode::Normal => Mix::Normal,
-        MixBlendMode::Multiply => Mix::Multiply,
-        MixBlendMode::Screen => Mix::Screen,
-        MixBlendMode::Overlay => Mix::Overlay,
-        MixBlendMode::Darken => Mix::Darken,
-        MixBlendMode::Lighten => Mix::Lighten,
-        MixBlendMode::ColorDodge => Mix::ColorDodge,
-        MixBlendMode::ColorBurn => Mix::ColorBurn,
-        MixBlendMode::HardLight => Mix::HardLight,
-        MixBlendMode::SoftLight => Mix::SoftLight,
-        MixBlendMode::Difference => Mix::Difference,
-        MixBlendMode::Exclusion => Mix::Exclusion,
-        MixBlendMode::Hue => Mix::Hue,
-        MixBlendMode::Saturation => Mix::Saturation,
-        MixBlendMode::Color => Mix::Color,
-        MixBlendMode::Luminosity => Mix::Luminosity,
-    };
-    BlendMode::new(mix, Compose::SrcOver)
 }

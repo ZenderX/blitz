@@ -88,7 +88,7 @@ pub use crate::node::Widget;
 
 pub use animation_snapshot::{AnimationSnapshot, AnimationSource};
 pub use blitz_traits::node_id::NodeId;
-pub use config::{DocumentConfig, StyleThreading};
+pub use config::{DocumentConfig, StyleThreading, SvgGuard};
 pub use document::{AdoptedSheetId, BaseDocument, DocGuard, DocGuardMut, Document, PlainDocument};
 pub use markup5ever::{
     LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,

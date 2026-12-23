@@ -3,6 +3,7 @@ use crate::color::{Color, ToColorColor as _};
 use anyrender::PaintScene;
 use kurbo::{Insets, Rect, Vec2};
 use peniko::{Compose, Fill, Mix};
+use std::f64::consts::SQRT_2;
 
 impl ElementCx<'_, '_> {
     pub(super) fn draw_outset_box_shadow(&self, scene: &mut impl PaintScene) {
@@ -71,7 +72,7 @@ impl ElementCx<'_, '_> {
                             rect,
                             shadow_color,
                             radius,
-                            shadow.base.blur.px() as f64 * self.scale,
+                            blur_std_dev(shadow.base.blur.px(), self.scale),
                         );
                     }
                 }
@@ -135,7 +136,7 @@ impl ElementCx<'_, '_> {
                 hole,
                 Color::WHITE,
                 radius,
-                shadow.base.blur.px() as f64 * self.scale,
+                blur_std_dev(shadow.base.blur.px(), self.scale),
             );
 
             scene.pop_layer();
@@ -147,6 +148,15 @@ impl ElementCx<'_, '_> {
 /// Device-pixel offset of a shadow given its CSS-px offsets.
 fn inset_shadow_offset(horizontal: f32, vertical: f32, scale: f64) -> (f64, f64) {
     (horizontal as f64 * scale, vertical as f64 * scale)
+}
+
+/// The `std_dev` to hand vello for a shadow's CSS-px blur radius, in device px.
+///
+/// CSS Backgrounds 3 "Blurring Shadow Edges" asks for a Gaussian of standard deviation
+/// half the radius. Vello's blurred rect evaluates `erf(d / std_dev)`, not
+/// `erf(d / (std_dev * sqrt 2))`, so it blurs as a Gaussian of `std_dev / sqrt 2`.
+fn blur_std_dev(blur: f32, scale: f64) -> f64 {
+    blur as f64 * scale / 2.0 * SQRT_2
 }
 
 /// A corner radius grown by `grow` (> 0) device px.
@@ -260,6 +270,12 @@ mod tests {
         assert_eq!(hole, Rect::new(4.0, 4.0, 96.0, 36.0));
         assert_eq!(radius, 16.0);
         assert_eq!(inner_radius(2.0, &border), 0.0);
+    }
+
+    #[test]
+    fn blur_standard_deviation_is_half_the_radius_in_vellos_units() {
+        // 8px blur at scale 2: a Gaussian of 8 device px, which vello is given times sqrt 2
+        assert_eq!(blur_std_dev(8.0, 2.0), 8.0 * SQRT_2);
     }
 
     #[test]

@@ -23,6 +23,9 @@ use crate::node::SvgImageData;
 use crate::stylo::SVG_SOURCE_PROPERTIES;
 use crate::{BaseDocument, Node, NodeData, NodeId};
 
+/// The deepest element nesting written out: the writer and usvg both recurse over it.
+const MAX_DEPTH: usize = 64;
+
 /// An element's fill box and stroke box, in user units of its own coordinate system
 /// (before its `transform`).
 type ObjectBoxes = HashMap<NodeId, (usvg::Rect, usvg::Rect)>;
@@ -34,12 +37,18 @@ pub(crate) fn parse_inline_svg_source(
     doc: &BaseDocument,
     svg_id: NodeId,
 ) -> Result<SvgImageData, (usvg::Error, String)> {
+    if is_too_deep(doc, svg_id) {
+        if let Some(guard) = &doc.svg_guard {
+            guard(None);
+        }
+        return Err((usvg::Error::ElementsLimitReached, String::new()));
+    }
     let measured = boxed_elements(doc, svg_id);
     let boxes = if measured.is_empty() {
         ObjectBoxes::new()
     } else {
         let source = SourceWriter::write(doc, svg_id, Pass::Measure(&measured));
-        let svg = parse(&source).map_err(|err| (err, source))?;
+        let svg = parse(doc, &source).map_err(|err| (err, source))?;
         measured
             .iter()
             .filter_map(|(&node_id, id)| {
@@ -49,11 +58,34 @@ pub(crate) fn parse_inline_svg_source(
             .collect()
     };
     let source = SourceWriter::write(doc, svg_id, Pass::Final(&boxes));
-    parse(&source).map_err(|err| (err, source))
+    parse(doc, &source).map_err(|err| (err, source))
 }
 
-fn parse(source: &str) -> Result<SvgImageData, usvg::Error> {
+fn parse(doc: &BaseDocument, source: &str) -> Result<SvgImageData, usvg::Error> {
+    if doc
+        .svg_guard
+        .as_ref()
+        .is_some_and(|guard| !guard(Some(source)))
+    {
+        return Err(usvg::Error::ElementsLimitReached);
+    }
     crate::util::parse_svg_image(source.as_bytes())
+}
+
+/// Whether the subtree nests past [`MAX_DEPTH`], found without recursion.
+fn is_too_deep(doc: &BaseDocument, svg_id: NodeId) -> bool {
+    let mut stack = vec![(svg_id, 1)];
+    while let Some((node_id, depth)) = stack.pop() {
+        let node = &doc.nodes[node_id];
+        if node.element_data().is_none() {
+            continue;
+        }
+        if depth > MAX_DEPTH {
+            return true;
+        }
+        stack.extend(node.children.iter().map(|&child| (child, depth + 1)));
+    }
+    false
 }
 
 /// Whether a restyle from `old` to `new` changes the source of the inline `<svg>` an

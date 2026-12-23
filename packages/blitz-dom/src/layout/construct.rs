@@ -448,6 +448,14 @@ pub(crate) fn parse_inline_svg(doc: &mut BaseDocument, svg_node_id: NodeId) {
             );
             #[cfg(not(feature = "tracing"))]
             let _ = err;
+            // A tree parsed before the markup changed no longer describes it
+            if let Some(element) = doc
+                .get_node_mut(svg_node_id)
+                .and_then(|node| node.element_data_mut())
+                && matches!(element.special_data, SpecialElementData::Image(_))
+            {
+                element.special_data = SpecialElementData::None;
+            }
         }
     }
 }

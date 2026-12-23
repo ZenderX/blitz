@@ -21,6 +21,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use style::Atom;
+use style::computed_values::isolation::T as Isolation;
+use style::computed_values::mix_blend_mode::T as MixBlendMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -1174,20 +1176,33 @@ impl Node {
             return true;
         }
 
-        if self.paints_in_group_layer() {
-            return true;
-        }
-
-        // TODO: mix-blend-mode
-        // TODO: isolation
-
-        false
+        self.has_group_effect()
+            || self.has_blend_mode()
+            || style.get_box().isolation == Isolation::Isolate
     }
 
-    /// Whether paint draws this box in a group layer (opacity, a filter, a clip-path or a
-    /// mask), which a descendant cannot step out of to leave an overflow clip around it, so
+    pub(crate) fn has_blend_mode(&self) -> bool {
+        self.primary_styles()
+            .is_some_and(|style| style.get_effects().mix_blend_mode != MixBlendMode::Normal)
+    }
+
+    /// Whether this box is a stacking context holding a blended box, so paint has to
+    /// isolate it for the blending to stop here.
+    pub fn isolates_blended_content(&self) -> bool {
+        self.stacking_context
+            .as_ref()
+            .is_some_and(|context| context.has_blended_box)
+    }
+
+    /// Whether paint draws this box in a group layer (opacity, a filter, a clip-path, a
+    /// mask or blending), which a descendant cannot step out of to leave an overflow clip around it, so
     /// such a group opens outside the clip when a box is released through it.
     pub fn paints_in_group_layer(&self) -> bool {
+        self.has_group_effect() || self.has_blend_mode() || self.isolates_blended_content()
+    }
+
+    // Style only: the stacking context flag is stale while contexts are rebuilt
+    fn has_group_effect(&self) -> bool {
         self.primary_styles().is_some_and(|style| {
             let effects = style.get_effects();
             style.clone_opacity() != 1.0
@@ -1274,6 +1289,10 @@ impl Node {
         let mut y = y - self.final_layout().location.y + self.scroll_offset().y as f32;
 
         if let Some(t) = *self.transform() {
+            // A collapsed box has no inverse, and NaN coordinates pass every bound test
+            if t.determinant() == 0.0 {
+                return None;
+            }
             let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
             x = (p.x / scale) as f32;
             y = (p.y / scale) as f32;

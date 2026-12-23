@@ -102,19 +102,7 @@ impl ElementCx<'_, '_> {
                 &label_box,
                 None,
                 None,
-                |scene| {
-                    crate::text::stroke_text(
-                        scene,
-                        layout.lines(),
-                        dom,
-                        &|_| text_transform,
-                        self.scale,
-                        self.node.id,
-                        None,
-                        &mut self.context.draw_text_context.borrow_mut(),
-                        None,
-                    );
-                },
+                |scene| self.draw_control_text(scene, &layout, text_transform),
             );
         }
 

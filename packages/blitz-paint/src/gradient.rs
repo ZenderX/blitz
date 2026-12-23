@@ -338,30 +338,33 @@ fn resolve_color_stops<T>(
 ) -> (f32, f32) {
     let mut hint: Option<f32> = None;
 
-    for (idx, item) in items.iter().enumerate() {
-        let (color, offset) = match item {
-            GenericGradientItem::SimpleColorStop(color) => {
-                let step = 1.0 / (items.len() as f32 - 1.0);
-                (
-                    color.resolve_to_absolute(current_color).as_dynamic_color(),
-                    step * idx as f32,
-                )
-            }
+    let mut stops: Vec<Stop> = Vec::with_capacity(items.len());
+    for item in items {
+        let (color, position) = match item {
+            GenericGradientItem::SimpleColorStop(color) => (Some(color), None),
             GenericGradientItem::ComplexColorStop { color, position } => {
-                let offset = item_resolver(gradient_length, position);
-                if let Some(offset) = offset {
-                    (
-                        color.resolve_to_absolute(current_color).as_dynamic_color(),
-                        offset,
-                    )
-                } else {
-                    continue;
+                match item_resolver(gradient_length, position) {
+                    Some(offset) => (Some(color), Some(offset)),
+                    None => continue,
                 }
             }
             GenericGradientItem::InterpolationHint(position) => {
-                hint = item_resolver(gradient_length, position);
-                continue;
+                match item_resolver(gradient_length, position) {
+                    Some(offset) => (None, Some(offset)),
+                    None => continue,
+                }
             }
+        };
+        stops.push(Stop {
+            color: color.map(|color| color.resolve_to_absolute(current_color).as_dynamic_color()),
+            position,
+        });
+    }
+
+    for (idx, (color, offset)) in place_stops(stops).into_iter().enumerate() {
+        let Some(color) = color else {
+            hint = Some(offset);
+            continue;
         };
 
         if idx == 0 && !repeating && offset != 0.0 {
@@ -370,38 +373,23 @@ fn resolve_color_stops<T>(
                 .push(peniko::ColorStop { color, offset: 0.0 });
         }
 
-        match hint {
+        match hint.take() {
             None => gradient.stops.push(peniko::ColorStop { color, offset }),
             Some(hint) => {
                 let &last_stop = gradient.stops.last().unwrap();
 
                 if hint <= last_stop.offset {
-                    // Upstream code has a bug here, so we're going to do something different
-                    match gradient.stops.len() {
-                        0 => (),
-                        1 => {
-                            gradient.stops.pop();
-                        }
-                        _ => {
-                            let prev_stop = gradient.stops[gradient.stops.len() - 2];
-                            if prev_stop.offset == hint {
-                                gradient.stops.pop();
-                            }
-                        }
-                    }
                     gradient.stops.push(peniko::ColorStop {
                         color,
                         offset: hint,
                     });
+                    gradient.stops.push(peniko::ColorStop { color, offset });
                 } else if hint >= offset {
                     gradient.stops.push(peniko::ColorStop {
                         color: last_stop.color,
                         offset: hint,
                     });
-                    gradient.stops.push(peniko::ColorStop {
-                        color,
-                        offset: last_stop.offset,
-                    });
+                    gradient.stops.push(peniko::ColorStop { color, offset });
                 } else if hint == (last_stop.offset + offset) / 2.0 {
                     gradient.stops.push(peniko::ColorStop { color, offset });
                 } else {
@@ -446,6 +434,17 @@ fn resolve_color_stops<T>(
         }
     }
 
+    // A repeating gradient of no length has no period to scale by: paint its last color
+    if repeating
+        && let (Some(first), Some(&last)) = (gradient.stops.first(), gradient.stops.last())
+        && last.offset <= first.offset
+    {
+        gradient.stops.clear();
+        for offset in [0.0, 1.0] {
+            gradient.stops.push(ColorStop { offset, ..last });
+        }
+    }
+
     // Post-process the stops for repeating gradients
     if repeating && gradient.stops.len() > 1 {
         let first_offset = gradient.stops.first().unwrap().offset;
@@ -471,6 +470,45 @@ fn resolve_color_stops<T>(
         }
         (0.0, 1.0)
     }
+}
+
+/// A color stop, or an interpolation hint where `color` is `None`.
+struct Stop {
+    color: Option<DynamicColor>,
+    position: Option<f32>,
+}
+
+/// Gives every stop its offset as CSS does (css-images-3 `#color-stop-fixup`): the ends
+/// default to 0 and 1, a stop before an earlier one moves up to it, and a run without
+/// positions is spread evenly between its neighbours.
+fn place_stops(mut stops: Vec<Stop>) -> Vec<(Option<DynamicColor>, f32)> {
+    if let Some(first) = stops.first_mut() {
+        first.position.get_or_insert(0.0);
+    }
+    let mut largest = f32::MIN;
+    for position in stops.iter_mut().filter_map(|stop| stop.position.as_mut()) {
+        largest = largest.max(*position);
+        *position = largest;
+    }
+    if let Some(last) = stops.last_mut() {
+        last.position.get_or_insert(largest.max(1.0));
+    }
+
+    let mut placed: Vec<(Option<DynamicColor>, f32)> = Vec::with_capacity(stops.len());
+    let mut unplaced = Vec::new();
+    for stop in stops {
+        let Some(offset) = stop.position else {
+            unplaced.push(stop.color);
+            continue;
+        };
+        let start = placed.last().map_or(offset, |&(_, offset)| offset);
+        let step = (offset - start) / (unplaced.len() + 1) as f32;
+        for (i, color) in unplaced.drain(..).enumerate() {
+            placed.push((color, start + step * (i + 1) as f32));
+        }
+        placed.push((stop.color, offset));
+    }
+    placed
 }
 
 #[inline]

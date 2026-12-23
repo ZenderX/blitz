@@ -72,6 +72,7 @@ impl BaseDocument {
             incremental: Some(self.incremental_layout),
             abort_signal: Some(abort_signal),
             subdocument_depth: self.subdocument_depth + 1,
+            svg_guard: self.svg_guard.clone(),
         }
     }
 

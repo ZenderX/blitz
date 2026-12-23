@@ -342,6 +342,10 @@ pub struct HoistedPaintChildren {
     /// Whether a fixed box paints in this context or in one nested in it, under a containing
     /// block at or above this box, so that it can paint past this box's border box.
     pub has_released_box: bool,
+
+    /// Whether a box of this context, not of one nested in it, has a `mix-blend-mode`,
+    /// which must not blend with anything behind the context.
+    pub has_blended_box: bool,
 }
 
 impl HoistedPaintChildren {
@@ -351,6 +355,7 @@ impl HoistedPaintChildren {
             negative_z_count: 0,
             content_area: taffy::Rect::ZERO,
             has_released_box: false,
+            has_blended_box: false,
         }
     }
 
@@ -878,6 +883,8 @@ impl BaseDocument {
                     );
                 }
 
+                stacking_context.has_blended_box |= self.nodes[child_id].has_blend_mode();
+
                 // TODO: more complete hoisting detection
                 match self.hoisted_z_index(
                     child_id,
@@ -917,6 +924,7 @@ impl BaseDocument {
         }
 
         if let Some(parent_stacking_context) = parent_stacking_context {
+            parent_stacking_context.has_blended_box |= stacking_context.has_blended_box;
             parent_stacking_context
                 .children
                 .extend(stacking_context.children.iter().cloned());

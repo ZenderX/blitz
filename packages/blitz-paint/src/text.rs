@@ -325,6 +325,8 @@ pub(crate) struct DrawTextContext {
     path_scratch: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
     win_ascent_ratios: WinAscentCache,
+    /// The nodes whose runs draw; empty draws every run.
+    pub(crate) only_nodes: Vec<NodeId>,
 }
 
 /// Resolve the CSS `text-decoration-thickness` to a device-pixel size.
@@ -666,6 +668,7 @@ pub(crate) fn stroke_text<'a>(
         path_scratch,
         deco_boxes,
         win_ascent_ratios,
+        only_nodes,
     } = context;
     stack.clear();
     path_scratch.clear();
@@ -711,6 +714,9 @@ pub(crate) fn stroke_text<'a>(
                     _ => 0,
                 };
                 run_glyphs = Some((run.index(), glyph_start + glyph_count));
+                if !only_nodes.is_empty() && !only_nodes.contains(&glyph_run.style().brush.id) {
+                    continue;
+                }
                 let font = run.font();
                 let font_size = run.font_size();
                 let metrics = run.metrics();

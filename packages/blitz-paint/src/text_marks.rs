@@ -21,6 +21,7 @@ pub(crate) fn draw_line_hyphens(
     doc: &BaseDocument,
     line_transform: LineTransform<'_>,
     scale: f64,
+    only_nodes: &[NodeId],
 ) {
     for line in text_layout.layout.lines() {
         let transform = line_transform(&line);
@@ -30,6 +31,9 @@ pub(crate) fn draw_line_hyphens(
         let Some(glyph_run) = line.items().filter_map(glyph_run).last() else {
             continue;
         };
+        if !only_nodes.is_empty() && !only_nodes.contains(&glyph_run.style().brush.id) {
+            continue;
+        }
         let run = glyph_run.run();
         let color = node_color(doc, glyph_run.style().brush.id);
         scene.draw_glyphs(
@@ -61,6 +65,7 @@ pub(crate) fn draw_emphasis_marks(
     doc: &BaseDocument,
     line_transform: LineTransform<'_>,
     scale: f64,
+    only_nodes: &[NodeId],
 ) {
     if text_layout.emphasis_marks.is_empty() {
         return;
@@ -83,6 +88,10 @@ pub(crate) fn draw_emphasis_marks(
                 let advance = cluster.advance();
                 if let Some(mark) = text_layout.emphasis_mark(&cluster) {
                     let node_id = cluster.first_style().brush.id;
+                    if !only_nodes.is_empty() && !only_nodes.contains(&node_id) {
+                        x += advance;
+                        continue;
+                    }
                     let (color, is_under) = match node_paint {
                         Some((id, color, is_under)) if id == node_id => (color, is_under),
                         _ => {

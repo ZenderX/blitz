@@ -203,22 +203,6 @@ impl BaseDocument {
         // || !inline_layout.text.is_empty();
         // || !inline_layout.layout.inline_boxes().is_empty();
 
-        // Short circuit if inline context contains no text or inline boxes
-        if !has_styles_preventing_being_collapsed_through
-            && inline_layout.text.is_empty()
-            && inline_layout.layout.inline_boxes().is_empty()
-        {
-            // Put layout back
-            self.nodes[node_id]
-                .data
-                .downcast_element_mut()
-                .unwrap()
-                .inline_layout_data = Some(inline_layout);
-            return LayoutOutput::from_outer_size(
-                Size::ZERO.maybe_max(container_pb.sum_axes().map(Some)),
-            );
-        }
-
         // Resolve node's preferred/min/max sizes (width/heights) against the available space (percentages resolve to pixel values)
         // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
         let (node_size, node_min_size, node_max_size, aspect_ratio) = match sizing_mode {
@@ -250,6 +234,46 @@ impl BaseDocument {
                 (node_size, style_min_size, style_max_size, aspect_ratio)
             }
         };
+
+        // Short circuit if inline context contains no text or inline boxes
+        if inline_layout.text.is_empty() && inline_layout.layout.inline_boxes().is_empty() {
+            // Put layout back
+            self.nodes[node_id]
+                .data
+                .downcast_element_mut()
+                .unwrap()
+                .inline_layout_data = Some(inline_layout);
+
+            let set_size = known_dimensions.or(node_size);
+            let width = set_size
+                .width
+                .unwrap_or(content_box_inset.horizontal_axis_sum())
+                .maybe_clamp(node_min_size.width, node_max_size.width)
+                .max(pb_sum.width);
+            // Only an auto height comes from the ratio
+            let auto_height = match aspect_ratio {
+                Some(ratio) => {
+                    (width - box_sizing_adjustment.width) / ratio + box_sizing_adjustment.height
+                }
+                None => content_box_inset.vertical_axis_sum(),
+            };
+            let height = set_size
+                .height
+                .unwrap_or(auto_height)
+                .maybe_clamp(node_min_size.height, node_max_size.height)
+                .max(pb_sum.height);
+
+            let mut output = LayoutOutput::from_outer_size(Size { width, height });
+            output.scrollable_overflow_rect = taffy::Rect {
+                left: 0.0,
+                right: width - border.horizontal_axis_sum() - scrollbar_gutter.x,
+                top: 0.0,
+                bottom: padding.vertical_axis_sum(),
+            };
+            output.margins_can_collapse_through =
+                !has_styles_preventing_being_collapsed_through && height == 0.0;
+            return output;
+        }
 
         // Compute available space
         let available_space = Size {

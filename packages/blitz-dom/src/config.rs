@@ -28,6 +28,14 @@ pub enum StyleThreading {
     Sequential,
 }
 
+/// Vets the source an inline `<svg>` is about to be parsed from; `false` drops the
+/// image. usvg recurses over what the source references, and a stack overflow cannot
+/// be caught, so an embedder showing untrusted markup sets one.
+///
+/// `None` reports a subtree already dropped for nesting too deeply to write out, so the
+/// embedder can say so; the answer is then ignored.
+pub type SvgGuard = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
 /// Options used when constructing a [`BaseDocument`](crate::BaseDocument)
 #[derive(Default)]
 pub struct DocumentConfig {
@@ -62,4 +70,6 @@ pub struct DocumentConfig {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub subdocument_depth: usize,
+    /// Asked before each parse of an inline `<svg>`.
+    pub svg_guard: Option<SvgGuard>,
 }
