@@ -58,27 +58,19 @@ pub(crate) fn combined_text_transform(layout: &Layout<TextBrush>, content: Size)
 /// drew (parley splits a run at each style change).
 pub(crate) fn upright_cell_centres(
     glyph_run: &GlyphRun<'_, TextBrush>,
-    glyph_start: usize,
+    cells: &[(f32, char)],
     flow: LayoutFlow,
     orientation: TextOrientation,
 ) -> Vec<Option<Point>> {
-    let run = glyph_run.run();
-    let metrics = run.metrics();
+    let metrics = glyph_run.run().metrics();
     let centre_y = glyph_run.baseline() as f64 + (metrics.descent - metrics.ascent) as f64 / 2.0;
     let mut x = glyph_run.offset() as f64;
-    run.visual_clusters()
-        .flat_map(|cluster| {
-            let is_upright = is_upright(flow, orientation, cluster.source_char());
-            cluster
-                .glyphs()
-                .map(move |glyph| (glyph.advance, is_upright))
-        })
-        .skip(glyph_start)
-        .take(glyph_run.glyphs().count())
-        .map(|(advance, is_upright)| {
+    cells
+        .iter()
+        .map(|&(advance, source)| {
             let centre = Point::new(x + advance as f64 / 2.0, centre_y);
             x += advance as f64;
-            is_upright.then_some(centre)
+            is_upright(flow, orientation, source).then_some(centre)
         })
         .collect()
 }

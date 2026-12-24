@@ -11,6 +11,8 @@
 //! Not modelled: inter-character annotations, annotation overhang, justification inside a
 //! column, and line breaks inside a ruby container.
 
+use std::collections::HashMap;
+
 use parley::layout::{Alignment, LineMetrics, PositionedLayoutItem};
 use style::computed_values::ruby_align::T as RubyAlign;
 use style::values::computed::{Display, RubyPosition};
@@ -184,6 +186,8 @@ pub(crate) struct LineRoom {
 impl LineRoom {
     pub(crate) fn measure(layout: &parley::Layout<TextBrush>, reaches: &[LineReach]) -> Self {
         let mut room = Self::default();
+        let reaches: HashMap<u64, &LineReach> =
+            reaches.iter().map(|reach| (reach.id, reach)).collect();
         for line in layout.lines() {
             let (top, bottom) = line_box(line.metrics());
             let (mut above, mut below) = (0.0f32, 0.0f32);
@@ -191,7 +195,7 @@ impl LineRoom {
                 let PositionedLayoutItem::InlineBox(ibox) = item else {
                     continue;
                 };
-                if let Some(reach) = reaches.iter().find(|reach| reach.id == ibox.id) {
+                if let Some(reach) = reaches.get(&ibox.id) {
                     above = above.max(top - (ibox.y - reach.above));
                     below = below.max(ibox.y + ibox.height + reach.below - bottom);
                 }

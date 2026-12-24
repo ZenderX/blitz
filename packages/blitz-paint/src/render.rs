@@ -6,12 +6,13 @@ mod clip_path;
 mod column_rule;
 mod form_controls;
 mod inline_background;
+mod made_images;
 mod mask;
 mod resizer;
 mod table_border;
 mod text_clip;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::{ISOLATION_ALPHA, LayerManager, blend_mode};
 use crate::sizing::compute_object_fit;
-use crate::text::DrawTextContext;
+use crate::text::{DrawTextContext, LineText, split_lines};
 use crate::text_overflow::{ShapedEllipses, TextOverflow};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{Filter, PaintScene, Scene};
@@ -32,7 +33,7 @@ use blitz_dom::node::{
 };
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
-use inline_background::{InlineBoxes, InlineText};
+use inline_background::{InlineBoxes, InlineText, pass_index};
 
 use style::computed_values::mix_blend_mode::T as MixBlendMode;
 use style::computed_values::position::T as Position;
@@ -139,6 +140,8 @@ pub struct BlitzDomPainter<'dom, 'a> {
     mask_visits: Cell<u32>,
     /// Raster background tiles drawn so far.
     tiles: Cell<u64>,
+    /// The bytes of slices and patterns this paint holds.
+    made_images: made_images::MadeImages,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
 
@@ -196,6 +199,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             shaped_ellipses: RefCell::new(ShapedEllipses::new()),
             mask_visits: Cell::new(0),
             tiles: Cell::new(0),
+            made_images: made_images::MadeImages::default(),
             selection_ranges,
             custom_widget_scenes,
             captured,
@@ -424,6 +428,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let transform = parent_style_transform
             * Affine::translate(box_position)
             * node.transform().unwrap_or_default();
+        // A collapsed or non-finite box paints nothing, and its descendants share the fault
+        if !is_drawable(transform) {
+            return;
+        }
 
         let screen_transform = Affine::translate(Vec2 {
             x: -self.initial_x,
@@ -949,6 +957,12 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
     }
 }
 
+/// Whether `transform` is finite and can be inverted. A turn of 90 degrees leaves a
+/// determinant of rounding noise rather than 0, which is as collapsed.
+fn is_drawable(transform: Affine) -> bool {
+    transform.is_finite() && transform.determinant().abs() > 1e-12
+}
+
 /// An overflow clip layer open around the content being drawn, which a hoisted child released
 /// from it steps out of while it draws.
 pub(crate) struct ContentClip<'a> {
@@ -990,6 +1004,8 @@ struct InlinePass<'a, 'c> {
     /// The atomic inlines inside a group, with their innermost one.
     grouped: &'a [(NodeId, usize)],
     line_local: crate::text::LineTransform<'a>,
+    /// The text of each pass: the inline root's own, then each group's.
+    lines: &'a [Vec<LineText<'a>>],
     clip_rect: Rect,
     content_clip: Option<&'a ContentClip<'c>>,
 }
@@ -1254,8 +1270,6 @@ impl ElementCx<'_, '_> {
                 crate::vertical_text::line_transform(flow, content, line)
                     .map_or(origin, |line_transform| origin * line_transform)
             };
-            let line_transform =
-                |line: &parley::Line<'_, TextBrush>| self.transform * line_local(line);
             let vertical_flow = flow.is_vertical().then_some(flow);
 
             // A `background-clip: text` mask holds the text alone: no backgrounds,
@@ -1284,6 +1298,7 @@ impl ElementCx<'_, '_> {
                 first_line: first_line.as_deref(),
                 cuts: overflow.as_ref().map(|overflow| &overflow.cuts),
                 vertical_flow,
+                mask_lines: OnceCell::new(),
             };
             let boxes = if is_mask {
                 InlineBoxes::default()
@@ -1298,7 +1313,9 @@ impl ElementCx<'_, '_> {
                 grouped.sort_by_key(|&(_, group)| group);
                 grouped
             };
+            let lines = self.pass_lines(&inline_text, &boxes);
             let pass = InlinePass {
+                lines: &lines,
                 text: &inline_text,
                 boxes: &boxes,
                 grouped: &grouped,
@@ -1313,7 +1330,7 @@ impl ElementCx<'_, '_> {
                     scene,
                     self.context.dom,
                     text_layout,
-                    &line_transform,
+                    &line_local,
                     self.transform,
                     self.scale,
                     !is_mask,
@@ -1343,8 +1360,9 @@ impl ElementCx<'_, '_> {
                 (scroll_offset, 0.0)
             };
 
-            let transform = self.transform
-                * Affine::translate((pos.x * self.scale - scroll_x, pos.y * self.scale - scroll_y));
+            let local =
+                Affine::translate((pos.x * self.scale - scroll_x, pos.y * self.scale - scroll_y));
+            let transform = self.transform * local;
 
             let editor = &input_data.editor;
             let text = editor.raw_text();
@@ -1430,48 +1448,48 @@ impl ElementCx<'_, '_> {
                 &self.frame.content_box,
                 None,
                 None,
-                |scene| self.draw_control_text(scene, layout, transform),
+                |scene| self.draw_control_text(scene, layout, local),
             );
         }
     }
 
-    /// Text laid out apart from an inline formatting context, and its shadows.
+    /// Text laid out apart from an inline formatting context, and its shadows, placed by
+    /// `local` in the element's box.
     fn draw_control_text(
         &self,
         scene: &mut impl PaintScene,
         layout: &parley::Layout<TextBrush>,
-        transform: Affine,
+        local: Affine,
     ) {
         let dom = self.context.dom;
         let context = &mut *self.context.draw_text_context.borrow_mut();
+        let lines = split_lines(layout, None, false, 1, |_| 0).remove(0);
         if !context.is_mask {
-            let local_origin = self.transform.inverse() * transform;
             crate::text_shadow::draw_text_shadows(
                 scene,
                 dom,
-                layout.lines(),
+                &lines,
                 self.transform,
                 self.scale,
-                |shadow, nodes| {
-                    context.only_nodes.extend(nodes);
+                |shadow, lines| {
                     crate::text::stroke_text(
                         shadow,
-                        layout.lines().enumerate(),
+                        lines,
                         dom,
-                        &|_| local_origin,
+                        &|_| local,
                         self.scale,
                         self.node.id,
                         None,
                         context,
                         None,
                     );
-                    context.only_nodes.clear();
                 },
             );
         }
+        let transform = self.transform * local;
         crate::text::stroke_text(
             scene,
-            layout.lines().enumerate(),
+            &lines,
             dom,
             &|_| transform,
             self.scale,
@@ -1514,10 +1532,9 @@ impl ElementCx<'_, '_> {
                 y: pos.y + y_offset as f64,
             };
 
-            let transform =
-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+            let local = Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
-            self.draw_control_text(scene, layout, transform);
+            self.draw_control_text(scene, layout, local);
         }
     }
 
@@ -1765,6 +1782,7 @@ impl ElementCx<'_, '_> {
             boxes,
             grouped,
             line_local,
+            lines,
             clip_rect,
             content_clip,
         } = *pass;
@@ -1792,16 +1810,8 @@ impl ElementCx<'_, '_> {
             );
         }
 
-        // `None` draws every run; an empty list draws none
-        let nodes = boxes.nodes_in(group);
-        if nodes.is_none_or(|nodes| !nodes.is_empty()) {
-            let nodes: HashSet<NodeId> = nodes.unwrap_or_default().iter().copied().collect();
-            let line_range = boxes.lines_in(group, text_layout.layout.len());
-            let lines = || {
-                line_range
-                    .clone()
-                    .filter_map(|index| Some((index, text_layout.layout.get(index)?)))
-            };
+        let lines: &[LineText<'_>] = lines.get(pass_index(group)).map_or(&[], Vec::as_slice);
+        if !lines.is_empty() {
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             if let Some(cuts) = text.cuts {
                 draw_text_context.cuts.clone_from(cuts);
@@ -1812,23 +1822,14 @@ impl ElementCx<'_, '_> {
                 crate::text_shadow::draw_text_shadows(
                     scene,
                     self.context.dom,
-                    lines().map(|(_, line)| line),
+                    lines,
                     self.transform,
                     self.scale,
                     |shadow, shadowed| {
-                        let shadowed: Vec<NodeId> = shadowed
-                            .iter()
-                            .copied()
-                            .filter(|node| nodes.is_empty() || nodes.contains(node))
-                            .collect();
-                        if shadowed.is_empty() {
-                            return;
-                        }
                         let line_transform = line_local;
-                        draw_text_context.only_nodes.extend(&shadowed);
                         crate::text::stroke_text(
                             shadow,
-                            lines(),
+                            shadowed,
                             self.context.dom,
                             line_transform,
                             self.scale,
@@ -1839,34 +1840,28 @@ impl ElementCx<'_, '_> {
                         );
                         crate::text_marks::draw_line_hyphens(
                             shadow,
-                            text_layout,
+                            shadowed,
                             self.context.dom,
                             line_transform,
                             self.scale,
-                            line_range.clone(),
-                            &draw_text_context.only_nodes,
                             &draw_text_context.cuts,
                         );
                         crate::text_marks::draw_emphasis_marks(
                             shadow,
-                            text_layout,
+                            shadowed,
                             self.context.dom,
                             line_transform,
                             self.scale,
-                            line_range.clone(),
-                            &draw_text_context.only_nodes,
                             &draw_text_context.cuts,
                         );
-                        draw_text_context.only_nodes.clear();
                     },
                 );
             }
 
             // Render text
-            draw_text_context.only_nodes.extend(&nodes);
             crate::text::stroke_text(
                 scene,
-                lines(),
+                lines,
                 self.context.dom,
                 &line_transform,
                 self.scale,
@@ -1877,25 +1872,20 @@ impl ElementCx<'_, '_> {
             );
             crate::text_marks::draw_line_hyphens(
                 scene,
-                text_layout,
+                lines,
                 self.context.dom,
                 &line_transform,
                 self.scale,
-                line_range.clone(),
-                &draw_text_context.only_nodes,
                 &draw_text_context.cuts,
             );
             crate::text_marks::draw_emphasis_marks(
                 scene,
-                text_layout,
+                lines,
                 self.context.dom,
                 &line_transform,
                 self.scale,
-                line_range.clone(),
-                &draw_text_context.only_nodes,
                 &draw_text_context.cuts,
             );
-            draw_text_context.only_nodes.clear();
             draw_text_context.cuts.clear();
         }
 
@@ -1942,7 +1932,7 @@ impl ElementCx<'_, '_> {
             let initial_y = translation.y + self.frame.content_box.origin().y;
             // let transform = self.transform.then_translate(Vec2 { x, y });
 
-            let painter = BlitzDomPainter::new(
+            let mut painter = BlitzDomPainter::new(
                 &sub_doc,
                 scale,
                 width,
@@ -1951,6 +1941,8 @@ impl ElementCx<'_, '_> {
                 initial_y,
                 self.custom_widget_scenes,
             );
+            // One scene holds the images of both, so one total bounds them
+            painter.made_images = self.context.made_images.for_sub_document();
             painter.paint_scene(scene);
         }
     }

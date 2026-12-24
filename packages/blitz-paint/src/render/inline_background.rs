@@ -5,8 +5,8 @@
 //! A decoration paints as `box-decoration-break: slice` asks: into one box as long as all the
 //! fragments laid end to end, of which each line shows its own piece.
 
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyrender::{PaintScene, Scene};
@@ -32,7 +32,7 @@ use super::text_clip::TextClip;
 use crate::color::{Color, ToColorColor as _};
 use crate::filters::convert_filters;
 use crate::layers::blend_mode;
-use crate::text::LineTransform;
+use crate::text::{LineText, LineTransform, split_lines};
 use crate::text_overflow::LineCuts;
 use crate::text_shadow::recolour;
 
@@ -47,6 +47,66 @@ pub(super) struct InlineText<'a> {
     pub(super) first_line: Option<&'a ComputedValues>,
     pub(super) cuts: Option<&'a LineCuts>,
     pub(super) vertical_flow: Option<blitz_dom::node::LayoutFlow>,
+    /// Built at the first `background-clip: text` fragment.
+    pub(super) mask_lines: OnceCell<Vec<MaskLine<'a>>>,
+}
+
+/// One line's text, and where in it each node's runs and marks are: a fragment's mask
+/// takes its own, as a walk of the line per fragment is quadratic.
+pub(super) struct MaskLine<'a> {
+    text: LineText<'a>,
+    runs_of: HashMap<NodeId, Vec<usize>>,
+    marks_of: HashMap<NodeId, Vec<usize>>,
+}
+
+impl<'a> MaskLine<'a> {
+    fn of(text: LineText<'a>) -> Self {
+        let mut runs_of: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (index, run) in text.runs.iter().enumerate() {
+            runs_of.entry(run.node_id()).or_default().push(index);
+        }
+        let mut marks_of: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (index, mark) in text.marks.iter().enumerate() {
+            marks_of.entry(mark.node_id).or_default().push(index);
+        }
+        Self {
+            text,
+            runs_of,
+            marks_of,
+        }
+    }
+
+    /// The line's text held by `nodes`, in line order.
+    fn only(&self, nodes: &[NodeId]) -> LineText<'a> {
+        let picked = |of: &HashMap<NodeId, Vec<usize>>| {
+            let mut indexes: Vec<usize> = nodes
+                .iter()
+                .filter_map(|node| of.get(node))
+                .flatten()
+                .copied()
+                .collect();
+            indexes.sort_unstable();
+            indexes.dedup();
+            indexes
+        };
+        let runs = picked(&self.runs_of);
+        let is_last = runs
+            .last()
+            .is_some_and(|&run| run + 1 == self.text.runs.len());
+        LineText {
+            index: self.text.index,
+            line: self.text.line,
+            hyphen: self.text.hyphen.filter(|_| is_last),
+            marks: picked(&self.marks_of)
+                .into_iter()
+                .map(|index| self.text.marks[index].clone())
+                .collect(),
+            runs: runs
+                .into_iter()
+                .map(|index| self.text.runs[index].clone())
+                .collect(),
+        }
+    }
 }
 
 /// What one inline element paints besides its text.
@@ -65,8 +125,6 @@ pub(super) struct Decoration {
 struct PassContent {
     /// Indexes into [`InlineBoxes::elements`].
     elements: Vec<usize>,
-    /// The nodes of its glyph runs. Empty without groups.
-    nodes: Vec<NodeId>,
     /// The groups directly inside it.
     groups: Vec<usize>,
 }
@@ -82,34 +140,18 @@ pub(super) struct InlineBoxes {
     passes: Vec<PassContent>,
 }
 
-fn pass_index(pass: Option<usize>) -> usize {
+/// Where `pass` is among the passes: the inline root's own content, then each group's.
+pub(super) fn pass_index(pass: Option<usize>) -> usize {
     pass.map_or(0, |group| group + 1)
 }
 
 impl InlineBoxes {
-    /// The run nodes to draw in `pass`, `None` when there are no groups: draw them all.
-    pub(super) fn nodes_in(&self, pass: Option<usize>) -> Option<&[NodeId]> {
-        (!self.groups.is_empty()).then(|| self.pass(pass).map_or(&[][..], |pass| &pass.nodes))
-    }
-
     pub(super) fn groups_in(&self, pass: Option<usize>) -> &[usize] {
         self.pass(pass).map_or(&[], |pass| &pass.groups)
     }
 
     fn pass(&self, pass: Option<usize>) -> Option<&PassContent> {
         self.passes.get(pass_index(pass))
-    }
-
-    /// The lines of a layout of `count` lines which `pass` has content on.
-    pub(super) fn lines_in(&self, pass: Option<usize>, count: usize) -> Range<usize> {
-        let Some(group) = pass else {
-            return 0..count;
-        };
-        let fragments = &self.elements[self.groups[group]].fragments;
-        match (fragments.first(), fragments.last()) {
-            (Some(first), Some(last)) => first.line..count.min(last.line + 1),
-            _ => 0..0,
-        }
     }
 
     /// The atomic inlines which `group` paints itself.
@@ -193,20 +235,30 @@ impl ElementCx<'_, '_> {
                 .elements
                 .push(index);
         }
-        if !boxes.groups.is_empty() {
-            let mut seen = HashSet::new();
-            for item in text.layout.layout.lines().flat_map(|line| line.items()) {
-                let PositionedLayoutItem::GlyphRun(run) = item else {
-                    continue;
-                };
-                let id = run.style().brush.id;
-                if seen.insert(id) {
-                    let group = boxes.group_holding(dom, root, id);
-                    boxes.passes[pass_index(group)].nodes.push(id);
-                }
-            }
-        }
         boxes
+    }
+
+    /// The text each pass over `boxes` draws.
+    pub(super) fn pass_lines<'a>(
+        &self,
+        text: &InlineText<'a>,
+        boxes: &InlineBoxes,
+    ) -> Vec<Vec<LineText<'a>>> {
+        let mut pass_of_node: HashMap<NodeId, usize> = HashMap::new();
+        split_lines(
+            &text.layout.layout,
+            Some(text.layout),
+            text.vertical_flow.is_some(),
+            boxes.passes.len().max(1),
+            |id| {
+                if boxes.groups.is_empty() {
+                    return 0;
+                }
+                *pass_of_node.entry(id).or_insert_with(|| {
+                    pass_index(boxes.group_holding(self.context.dom, self.node.id, id))
+                })
+            },
+        )
     }
 
     /// Paint the shadows, backgrounds and borders of the inline boxes of `pass`, outer
@@ -469,7 +521,9 @@ impl ElementCx<'_, '_> {
             let mut text_clip = TextClip::default();
             if is_clipped_to_text {
                 let mut mask = Scene::new();
-                mask.append_scene(self.record_fragment_mask(text, fragment), slice.inverse());
+                if super::is_drawable(slice) {
+                    mask.append_scene(self.record_fragment_mask(text, fragment), slice.inverse());
+                }
                 text_clip = TextClip::with_text(mask);
             }
             // Only the two ends of the box keep what reaches past them
@@ -501,15 +555,7 @@ impl ElementCx<'_, '_> {
     /// The coverage of one fragment's text, in opaque black, in the inline root's border box.
     fn record_fragment_mask(&self, text: &InlineText, fragment: &InlineFragment) -> Scene {
         let mut mask = Scene::new();
-        let Some(line) = text.layout.layout.get(fragment.line) else {
-            return mask;
-        };
-        // Emphasis marks are looked for on every line of the paragraph
-        let mut visits = fragment.nodes.len() + 1;
-        if !text.layout.emphasis_marks.is_empty() {
-            visits += text.layout.layout.len();
-        }
-        if !self.context.take_mask_visits(visits) {
+        if !self.context.take_mask_visits(fragment.nodes.len() + 1) {
             return mask;
         }
         let dom = self.context.dom;
@@ -522,17 +568,29 @@ impl ElementCx<'_, '_> {
                 self.context.record_subtree_text(&mut mask, id, origin);
             }
         }
-        // An empty list would draw every run
-        if !fragment.nodes.is_empty() {
+        let mask_lines = text.mask_lines.get_or_init(|| {
+            split_lines(
+                &text.layout.layout,
+                Some(text.layout),
+                text.vertical_flow.is_some(),
+                1,
+                |_| 0,
+            )
+            .remove(0)
+            .into_iter()
+            .map(MaskLine::of)
+            .collect()
+        });
+        // A line without text has no entry
+        if let Ok(at) = mask_lines.binary_search_by_key(&fragment.line, |line| line.text.index) {
+            let lines = [mask_lines[at].only(&fragment.nodes)];
             let context = &mut *self.context.draw_text_context.borrow_mut();
-            context.only_nodes.extend(&fragment.nodes);
             if let Some(cuts) = text.cuts {
                 context.cuts = cuts.only(fragment.line);
             }
-            let has_hyphen = text.layout.line_hyphen(&line).is_some();
             crate::text::stroke_text(
                 &mut mask,
-                std::iter::once((fragment.line, line)),
+                &lines,
                 dom,
                 text.local,
                 self.scale,
@@ -542,29 +600,12 @@ impl ElementCx<'_, '_> {
                 text.vertical_flow,
             );
             let cuts = text.cuts.cloned().unwrap_or_default();
-            if has_hyphen {
-                crate::text_marks::draw_line_hyphens(
-                    &mut mask,
-                    text.layout,
-                    dom,
-                    text.local,
-                    self.scale,
-                    fragment.line..fragment.line + 1,
-                    &context.only_nodes,
-                    &cuts,
-                );
-            }
-            crate::text_marks::draw_emphasis_marks(
-                &mut mask,
-                text.layout,
-                dom,
-                text.local,
-                self.scale,
-                fragment.line..fragment.line + 1,
-                &context.only_nodes,
-                &cuts,
+            crate::text_marks::draw_line_hyphens(
+                &mut mask, &lines, dom, text.local, self.scale, &cuts,
             );
-            context.only_nodes.clear();
+            crate::text_marks::draw_emphasis_marks(
+                &mut mask, &lines, dom, text.local, self.scale, &cuts,
+            );
             context.cuts.clear();
         }
         self.context.draw_text_context.borrow_mut().is_mask = false;

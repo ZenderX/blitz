@@ -6,6 +6,9 @@
 //! top, on the side where the table's inline direction starts or ends. A known size is the
 //! grid's: the `width`/`height` of a table size its table box, not the wrapper.
 //!
+//! The cells past the grid's bounds are laid out here too, stacked directly under the
+//! grid as `bottom` captions of its width.
+//!
 //! Layout runs in the table's flow frame (see `writing_mode`), where top/bottom are the
 //! block-start/end sides, and in a vertical flow left is the inline-start side.
 
@@ -33,6 +36,8 @@ enum Side {
 
 struct Caption {
     id: DomNodeId,
+    /// A cell past the grid's bounds, which takes the grid's width whatever its own.
+    is_cell: bool,
     side: Side,
     size: Size<f32>,
     margin: Rect<f32>,
@@ -52,7 +57,7 @@ impl BaseDocument {
         inputs: LayoutInput,
         ctx: Arc<TableContext>,
     ) -> LayoutOutput {
-        if ctx.captions.is_empty() {
+        if ctx.captions.is_empty() && ctx.overflow.is_empty() {
             return compute_grid_layout(&mut TableTreeWrapper { doc: self, ctx }, node_id, inputs);
         }
         let Some(writing_mode) = self.nodes[dom_node_id(node_id)]
@@ -64,7 +69,18 @@ impl BaseDocument {
         let inline_start_is_left = writing_mode.is_vertical() || writing_mode.is_bidi_ltr();
         let basis = inputs.parent_size.width;
 
-        let mut captions: Vec<Caption> = Vec::with_capacity(ctx.captions.len());
+        let mut captions: Vec<Caption> = ctx
+            .overflow
+            .iter()
+            .map(|&id| Caption {
+                id,
+                is_cell: true,
+                side: Side::Bottom,
+                size: Size::ZERO,
+                margin: Rect::zero(),
+            })
+            .collect();
+        captions.reserve(ctx.captions.len());
         for &id in &ctx.captions {
             let Some(caption_side) = self.nodes[id]
                 .primary_styles()
@@ -84,6 +100,7 @@ impl BaseDocument {
                 .resolve_or_zero(basis, resolve_calc_value);
             captions.push(Caption {
                 id,
+                is_cell: false,
                 side,
                 size: Size::ZERO,
                 margin,
@@ -131,6 +148,7 @@ impl BaseDocument {
             let stretched = (grid.size.width - caption.margin.horizontal_axis_sum()).max(0.0);
             let width = self
                 .caption_style_width(caption.id, grid.size.width)
+                .filter(|_| !caption.is_cell)
                 .unwrap_or(stretched);
             caption.size = self.caption_size(caption.id, inputs, width);
         }

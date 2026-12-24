@@ -18,7 +18,7 @@ use style::values::specified::box_::DisplayInside;
 use style::values::specified::text::TextOverflowSide;
 
 use crate::glyph_paint::GlyphPaint;
-use crate::text::LineTransform;
+use crate::text::{LineTransform, split_lines};
 
 const ELLIPSIS: &str = "\u{2026}";
 /// Characters of a string value that are drawn: a page chooses the string.
@@ -56,8 +56,9 @@ impl Cut {
 pub(crate) type ShapedEllipses = HashMap<(*const (), *const (), String), Rc<Layout<TextBrush>>>;
 
 /// The cut of each line of one inline layout; lines past the end are whole.
+// Shared: every pass over an inline root's groups takes them
 #[derive(Clone, Default)]
-pub(crate) struct LineCuts(Vec<Cut>);
+pub(crate) struct LineCuts(Rc<Vec<Cut>>);
 
 impl LineCuts {
     pub(crate) fn get(&self, line_index: usize) -> Cut {
@@ -65,17 +66,20 @@ impl LineCuts {
     }
 
     fn set(&mut self, line_index: usize, cut: Cut) {
-        self.0.resize(line_index + 1, Cut::NONE);
-        self.0[line_index] = cut;
+        let cuts = Rc::make_mut(&mut self.0);
+        cuts.resize(line_index + 1, Cut::NONE);
+        cuts[line_index] = cut;
     }
 
     /// The cut of one line, for a drawing handed that line alone.
     pub(crate) fn only(&self, line_index: usize) -> Self {
-        Self(vec![self.get(line_index)])
+        let mut cuts = Self::default();
+        cuts.set(line_index, self.get(line_index));
+        cuts
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        *self = Self::default();
     }
 }
 
@@ -232,7 +236,7 @@ impl Truncation {
         scene: &mut impl PaintScene,
         doc: &BaseDocument,
         text_layout: &TextLayout,
-        line_transform: LineTransform<'_>,
+        line_local: LineTransform<'_>,
         element_transform: Affine,
         scale: f64,
         with_shadows: bool,
@@ -256,17 +260,18 @@ impl Truncation {
                     .unwrap_or(&styles);
                 let color = style.get_inherited_text().color.as_color_color();
                 let ink = GlyphPaint::of(style).ink(color, scale);
-                let transform = line_transform(&line);
+                let local = line_local(&line);
+                let transform = element_transform * local;
                 let origin = (x, line.metrics().baseline);
                 if with_shadows {
+                    let lines = split_lines(layout, None, false, 1, |_| 0).remove(0);
                     crate::text_shadow::draw_text_shadows(
                         scene,
                         doc,
-                        layout.lines(),
+                        &lines,
                         element_transform,
                         scale,
                         |shadow, _| {
-                            let local = element_transform.inverse() * transform;
                             crate::text_marks::draw_mark(shadow, layout, ink, local, scale, origin);
                         },
                     );

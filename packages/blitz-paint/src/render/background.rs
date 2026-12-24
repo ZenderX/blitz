@@ -1,10 +1,11 @@
+use super::made_images::Kind;
 use super::text_clip::TextClip;
 use super::{ElementCx, PhysicalTracks, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
 use crate::layers::{ISOLATION_ALPHA, background_blend_mode};
 use anyrender::PaintScene;
-use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
+use blitz_dom::node::{ImageData, ImageResourceData, SliceKey, SpecialElementData};
 use kurbo::{self, Affine, BezPath, Point, Rect, Shape, Size, Vec2};
 use peniko::{self, BlendMode, Fill};
 use style::{
@@ -30,10 +31,15 @@ use style::{
 #[cfg(feature = "tracing")]
 use tracing::warn;
 
-/// Raster background tiles one paint may draw.
-const MAX_TILES: u64 = 1 << 22;
-/// Gradient tiles are one fill each: a 4K page of 10px tiles fits.
-const MAX_GRADIENT_TILES: u64 = 1 << 17;
+mod pattern;
+use pattern::{GradientTile, Period, RasterTile, Tile};
+
+/// Background tiles one paint fills one by one; layers past it repeat a pattern
+const MAX_TILE_FILLS: u64 = 1 << 14;
+/// A layer of this few visible tiles is filled tile by tile even past the budget
+const FEW_TILES: u64 = 16;
+/// Device px past the viewport whose tiles are drawn, for a blur to bring into view
+const CULL_MARGIN: f64 = 128.0;
 
 /// A box from the CSS box model. Abstracts over the (structurally identical)
 /// computed value types of the `background-clip`/`background-origin` and
@@ -585,6 +591,9 @@ impl ElementCx<'_, '_> {
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();
         let bg_size = bg_size * self.scale;
+        if !is_paintable(bg_size) {
+            return;
+        }
 
         let x_ratio = bg_size.width / image_width;
         let y_ratio = bg_size.height / image_height;
@@ -610,33 +619,127 @@ impl ElementCx<'_, '_> {
             y_ratio,
         );
 
-        let transform = base_transform
-            .pre_scale_non_uniform(x_ratio, y_ratio)
-            .then_translate(Vec2 {
-                x: x.translate,
-                y: y.translate,
-            });
-        let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+        let tiling = Tiling {
+            transform: base_transform,
+            x,
+            y,
+            unit: (x_ratio, y_ratio),
+            size: bg_size,
+        };
+        self.draw_tiles(
+            scene,
+            &tiling,
+            self.tiled_area(layer),
+            anyrender::PaintRef::Image(to_peniko_image(image_data, quality).as_ref()),
+            None,
+            || RasterTile(image_data),
+        );
+    }
 
-        // `space` tiles are unbounded, and a sliced inline box draws them once per line
-        let tiles = self.context.tiles.get() + u64::from(x.count) * u64::from(y.count);
-        if tiles > MAX_TILES {
+    /// The layer's clip box, in the coordinate space of its positioning area
+    fn tiled_area(&self, layer: &ImageLayerStyles) -> Rect {
+        if self.layer_is_fixed(layer) {
+            self.fixed_positioning_area().0
+        } else if let Some(area) = self.local_scroll_area(layer) {
+            self.local_box_rect(area, layer.clip)
+        } else {
+            self.box_rect(layer.clip)
+        }
+    }
+
+    /// Fill the tiles of a layer which can show in `clip`, or their pattern once where
+    /// they are too many.
+    fn draw_tiles<T: Tile>(
+        &self,
+        scene: &mut impl PaintScene,
+        tiling: &Tiling,
+        clip: Rect,
+        brush: anyrender::PaintRef<'_>,
+        brush_transform: Option<Affine>,
+        tile: impl FnOnce() -> T,
+    ) {
+        let Tiling {
+            transform,
+            x,
+            y,
+            unit,
+            size,
+        } = *tiling;
+        let screen = Rect::new(
+            0.0,
+            0.0,
+            f64::from(self.context.width),
+            f64::from(self.context.height),
+        )
+        .inflate(CULL_MARGIN, CULL_MARGIN)
+            + Vec2::new(self.context.initial_x, self.context.initial_y);
+        let visible = transform.inverse().transform_rect_bbox(screen);
+        // A collapsed transform has no inverse
+        let visible = if visible.is_finite() {
+            visible.intersect(clip)
+        } else {
+            clip
+        };
+
+        let drawn = Size::new(x.rect_len * unit.0, y.rect_len * unit.1);
+        let columns = x.shown(drawn.width, visible.x0, visible.x1);
+        let rows = y.shown(drawn.height, visible.y0, visible.y1);
+        let count = columns.len() as u64 * rows.len() as u64;
+        let filled = self.context.tiles.get();
+        if count > FEW_TILES && filled.saturating_add(count) > MAX_TILE_FILLS {
+            self.context.tiles.set(filled.saturating_add(1));
+            let [a, b, c, d, _, _] = transform.as_coeffs();
+            let period = Period {
+                size: Size::new(x.period(size.width), y.period(size.height)),
+                tile: size,
+                scale: (a.hypot(b), c.hypot(d)),
+            };
+            let origin = Point::new(x.translate, y.translate);
+            let covered =
+                Rect::from_origin_size(origin, (x.extent(drawn.width), y.extent(drawn.height)));
+            let tile = tile();
+            let wanted = period.key(&tile);
+            let size = self.context.made_images.grant(wanted, Kind::Pattern);
+            let data = self.element.border_image_slices.get_or_insert_with(
+                self.context.dom.slice_cache(),
+                SliceKey { size, ..wanted },
+                None,
+                || Some(period.render(&tile, size)),
+            );
+            let Some(data) = data else {
+                return;
+            };
+            let (image, placement) = pattern::brush(data, size, &period, origin);
+            // Nearest keeps upright tiles crisp where a period is no whole number of px
+            let quality = if b == 0.0 && c == 0.0 {
+                peniko::ImageQuality::Low
+            } else {
+                to_image_quality(self.style.clone_image_rendering())
+            };
+            let image = image.with_quality(quality);
+            scene.fill(
+                Fill::NonZero,
+                transform,
+                anyrender::PaintRef::Image(image.as_ref()),
+                Some(placement),
+                &covered.intersect(visible),
+            );
             return;
         }
-        self.context.tiles.set(tiles);
+        self.context.tiles.set(filled.saturating_add(count));
 
-        for hc in 0..y.count {
-            for wc in 0..x.count {
-                let transform = transform.then_translate(Vec2 {
-                    x: wc as f64 * x.stride,
-                    y: hc as f64 * y.stride,
-                });
-
+        let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+        let first = transform.pre_translate(Vec2::new(x.translate, y.translate));
+        for row in rows {
+            for column in columns.clone() {
+                let offset = Vec2::new(f64::from(column) * x.stride, f64::from(row) * y.stride);
                 scene.fill(
-                    peniko::Fill::NonZero,
-                    transform,
-                    to_peniko_image(image_data, quality).as_ref(),
-                    None,
+                    Fill::NonZero,
+                    first
+                        .pre_translate(offset)
+                        .pre_scale_non_uniform(unit.0, unit.1),
+                    brush.clone(),
+                    brush_transform,
                     &tile_rect,
                 );
             }
@@ -678,6 +781,9 @@ impl ElementCx<'_, '_> {
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();
         let bg_size = bg_size * self.scale;
+        if !is_paintable(bg_size) {
+            return;
+        }
 
         let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
 
@@ -700,42 +806,33 @@ impl ElementCx<'_, '_> {
             bg_size.height,
         );
 
-        // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
-        let tiles = self.context.tiles.get() + u64::from(x.count) * u64::from(y.count);
-        if tiles > MAX_GRADIENT_TILES {
-            return;
-        }
-        self.context.tiles.set(tiles);
-
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
         let current_color = self.style.clone_color();
 
         let (gradient, gradient_transform) =
             to_peniko_gradient(gradient, tile_rect, self.scale, &current_color);
-        let brush = anyrender::Paint::Gradient(&gradient);
 
-        let transform = base_transform.then_translate(Vec2 {
-            x: x.translate,
-            y: y.translate,
-        });
-
-        for hc in 0..y.count {
-            for wc in 0..x.count {
-                let transform = transform.then_translate(Vec2 {
-                    x: wc as f64 * x.stride,
-                    y: hc as f64 * y.stride,
-                });
-
-                scene.fill(
-                    peniko::Fill::NonZero,
-                    transform,
-                    brush.clone(),
-                    gradient_transform,
-                    &tile_rect,
-                );
-            }
-        }
+        let tiling = Tiling {
+            transform: base_transform,
+            x,
+            y,
+            unit: (1.0, 1.0),
+            size: bg_size,
+        };
+        self.draw_tiles(
+            scene,
+            &tiling,
+            clip_rect,
+            anyrender::PaintRef::Gradient(&gradient),
+            gradient_transform,
+            || GradientTile::new(&gradient, gradient_transform),
+        );
     }
+}
+
+/// Whether tiles of this size can show anything
+fn is_paintable(size: Size) -> bool {
+    size.width > 0.0 && size.height > 0.0 && size.is_finite()
 }
 
 fn compute_layer_position_and_size(
@@ -931,6 +1028,7 @@ fn default_sizing(
 /// The placement and tiling of a background layer along one axis: a
 /// translation applied to the layer as a whole, the length of each filled
 /// rect, and the number of explicit tiles with the stride between them.
+#[derive(Clone, Copy)]
 struct AxisTiling {
     /// Translation (in device pixels) positioning the first tile
     translate: f64,
@@ -940,6 +1038,45 @@ struct AxisTiling {
     count: u32,
     /// Stride (in device pixels) between the starts of consecutive tiles
     stride: f64,
+}
+
+impl AxisTiling {
+    /// The tiles, each `length` long, which reach into `lo..hi`
+    fn shown(&self, length: f64, lo: f64, hi: f64) -> std::ops::Range<u32> {
+        if hi <= lo {
+            return 0..0;
+        }
+        if self.stride <= 0.0 {
+            return 0..self.count.min(1);
+        }
+        let first = (((lo - self.translate - length) / self.stride).floor() + 1.0).max(0.0);
+        let end = ((hi - self.translate) / self.stride)
+            .ceil()
+            .min(f64::from(self.count));
+        first as u32..(end as u32).max(first as u32)
+    }
+
+    /// From one image tile of `size` to the next
+    fn period(&self, size: f64) -> f64 {
+        if self.count > 1 { self.stride } else { size }
+    }
+
+    /// From the first tile's start to the end of the last, each `length` long
+    fn extent(&self, length: f64) -> f64 {
+        f64::from(self.count.saturating_sub(1)) * self.stride + length
+    }
+}
+
+/// The tiles of one layer
+struct Tiling {
+    /// From the positioning area's space to the scene
+    transform: Affine,
+    x: AxisTiling,
+    y: AxisTiling,
+    /// Device px in one unit of `rect_len`
+    unit: (f64, f64),
+    /// One image tile, in device px
+    size: Size,
 }
 
 /// Per-axis placement and tiling for a raster image layer. `Repeat`/`Round`

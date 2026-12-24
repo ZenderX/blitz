@@ -9,7 +9,9 @@ use crate::mutator::ViewportMut;
 use crate::net::{
     Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler, StylesheetLoader,
 };
-use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
+use crate::node::{
+    ImageData, NodeFlags, RasterImageData, SliceCache, SpecialElementData, Status, TextBrush,
+};
 use crate::scrolling::{ScrollAnimationState, ScrollGesture};
 use crate::selection::TextSelection;
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
@@ -218,6 +220,8 @@ pub struct BaseDocument {
     pub(crate) viewport: Viewport,
     // Scroll within our viewport
     pub(crate) viewport_scroll: crate::Point<f64>,
+    /// The images paint has made for this document's elements
+    slice_cache: Arc<SliceCache>,
     /// CSS media type used to evaluate `@media` rules.
     pub(crate) media_type: MediaType,
     /// Whether `prefers-reduced-motion` evaluates to `reduce` in `@media` rules.
@@ -656,6 +660,7 @@ impl BaseDocument {
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             viewport_scroll: crate::Point::ZERO,
+            slice_cache: Arc::default(),
             url: base_url,
             ua_stylesheets: HashMap::new(),
             nodes_to_stylesheet: BTreeMap::new(),
@@ -797,6 +802,11 @@ impl BaseDocument {
 
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    /// The images paint has made for this document's elements
+    pub fn slice_cache(&self) -> &Arc<SliceCache> {
+        &self.slice_cache
     }
 
     /// Wrapper around [`crate::net::stamped_request`]. Use the free function

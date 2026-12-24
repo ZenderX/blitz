@@ -607,6 +607,8 @@ impl BaseDocument {
         let mut ruby_room = ruby::LineRoom::default();
         let mut ruby_passes = 0;
 
+        let call_bound = break_call_bound(&inline_layout);
+
         #[cfg(not(feature = "floats"))]
         loop {
             let room = |line: usize| hyphenation::reserved_room(&hyphen_room, line);
@@ -617,7 +619,8 @@ impl BaseDocument {
                 .set_line_max_advance(cap_first_line(width - room(0)));
             breaker.state_mut().set_line_y(ruby_room.before(0));
             let mut line = 0;
-            while let Some(yield_data) = breaker.break_next() {
+            let mut calls = 0..call_bound;
+            while let Some(yield_data) = calls.next().and_then(|_| breaker.break_next()) {
                 if let parley::YieldData::LineBreak(_) = yield_data {
                     if line == 0 && first_line_cap.is_some() {
                         // Align line 1 in its full width, not the cap it was broken at.
@@ -628,6 +631,11 @@ impl BaseDocument {
                     state.set_line_max_advance(width - room(line));
                     state.set_line_y(state.line_y() + ruby_room.before(line));
                 }
+            }
+            if !breaker.is_done() {
+                drop(breaker);
+                break_unwrapped(&mut inline_layout.layout, call_bound);
+                break;
             }
             breaker.finish();
             match hyphenation::unfitted_hyphen(
@@ -682,7 +690,8 @@ impl BaseDocument {
             //
             // let mut saved_state = breaker.state().clone();
 
-            while let Some(yield_data) = breaker.break_next() {
+            let mut calls = 0..call_bound;
+            while let Some(yield_data) = calls.next().and_then(|_| breaker.break_next()) {
                 match yield_data {
                     YieldData::LineBreak(line_break_data) => {
                         let broken_height = line_break_data.line_height / scale;
@@ -818,6 +827,11 @@ impl BaseDocument {
                         // }
                     }
                 }
+            }
+            if !breaker.is_done() {
+                drop(breaker);
+                break_unwrapped(&mut inline_layout.layout, call_bound);
+                break;
             }
             breaker.finish();
             if placed_float {
@@ -1088,6 +1102,29 @@ impl BaseDocument {
                 && measured_size.height == 0.0,
         }
     }
+}
+
+/// Calls of `break_next` which one layout of `inline_layout` can need: a line takes a
+/// cluster or a box, and is broken at most 3 times beside floats.
+pub(super) fn break_call_bound(inline_layout: &crate::node::TextLayout) -> usize {
+    4 * (inline_layout.text.len() + inline_layout.layout.inline_boxes().len() + 1)
+}
+
+/// Puts the text on lines without a width limit, after the breaker passed `call_bound`:
+/// a defect there must cost the wrapping, not hang the host.
+fn break_unwrapped(layout: &mut parley::Layout<crate::node::TextBrush>, call_bound: usize) {
+    let mut breaker = layout.break_lines();
+    breaker.state_mut().set_layout_max_advance(f32::INFINITY);
+    breaker.state_mut().set_line_max_advance(f32::INFINITY);
+    let mut calls = 0..call_bound;
+    while let Some(yield_data) = calls.next().and_then(|_| breaker.break_next()) {
+        if let parley::YieldData::InlineBoxBreak(data) = yield_data {
+            breaker
+                .state_mut()
+                .append_inline_box_to_line(data.advance, 0.0);
+        }
+    }
+    breaker.finish();
 }
 
 /// Shrink-to-fit widths round up to Chrome's 1/64 px: whole pixels add up over nested

@@ -1,14 +1,14 @@
 use anyrender::PaintScene;
 use blitz_dom::{
     BaseDocument, NodeId,
-    node::{LayoutFlow, TextBrush},
+    node::{LayoutFlow, TextBrush, TextLayout},
     util::ToColorColor,
 };
 use kurbo::{Affine, BezPath, Cap, Circle, Rect, Stroke};
-use parley::{Affinity, Cursor, Layout, Line, PositionedLayoutItem, Selection};
+use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
 use style::properties::generated::longhands::visibility::computed_value::T as Visibility;
@@ -26,6 +26,180 @@ use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 /// The map from a line's layout coordinates to the scene: one transform for horizontal
 /// text, and one per line where vertical lines turn onto the block axis.
 pub(crate) type LineTransform<'a> = &'a dyn Fn(&Line<'_, TextBrush>) -> Affine;
+
+/// A glyph run of a [`LineText`].
+#[derive(Clone)]
+pub(crate) struct TextRun<'a> {
+    pub(crate) glyph_run: GlyphRun<'a, TextBrush>,
+    /// The advance and source character of each glyph, in vertical text only.
+    cells: Vec<(f32, char)>,
+}
+
+impl TextRun<'_> {
+    pub(crate) fn node_id(&self) -> NodeId {
+        self.glyph_run.style().brush.id
+    }
+}
+
+/// A `text-emphasis` mark and the character cell it sits by.
+#[derive(Clone)]
+pub(crate) struct EmphasisMark<'a> {
+    pub(crate) mark: &'a Layout<TextBrush>,
+    pub(crate) node_id: NodeId,
+    pub(crate) x: f32,
+    pub(crate) advance: f32,
+    /// Of the glyph run the character is in.
+    pub(crate) baseline: f32,
+    pub(crate) ascent: f32,
+    pub(crate) descent: f32,
+}
+
+/// What one drawing takes of a line. A drawing walks only what it paints: a walk of the
+/// whole line per inline group or shadow list is quadratic in the spans of a paragraph.
+pub(crate) struct LineText<'a> {
+    pub(crate) index: usize,
+    pub(crate) line: Line<'a, TextBrush>,
+    pub(crate) runs: Vec<TextRun<'a>>,
+    /// The hyphen a soft-hyphen break draws after the last of `runs`.
+    pub(crate) hyphen: Option<u32>,
+    pub(crate) marks: Vec<EmphasisMark<'a>>,
+}
+
+/// The entry of `lines` for line `index`; lines are added in order.
+fn line_entry<'l, 'a>(
+    lines: &'l mut Vec<LineText<'a>>,
+    index: usize,
+    line: &Line<'a, TextBrush>,
+) -> &'l mut LineText<'a> {
+    if lines.last().is_none_or(|last| last.index != index) {
+        lines.push(LineText {
+            index,
+            line: *line,
+            runs: Vec::new(),
+            hyphen: None,
+            marks: Vec::new(),
+        });
+    }
+    let last = lines.len() - 1;
+    &mut lines[last]
+}
+
+/// The lines of `layout`, shared out among `parts` drawings by the node of each run and
+/// mark. `extras` adds the hyphens and emphasis marks of an inline formatting context.
+pub(crate) fn split_lines<'a>(
+    layout: &'a Layout<TextBrush>,
+    extras: Option<&'a TextLayout>,
+    is_vertical: bool,
+    parts: usize,
+    mut part_of: impl FnMut(NodeId) -> usize,
+) -> Vec<Vec<LineText<'a>>> {
+    let mut split: Vec<Vec<LineText<'a>>> = (0..parts).map(|_| Vec::new()).collect();
+    for (index, line) in layout.lines().enumerate() {
+        let mut last_part = None;
+        // The parley run being walked: it holds several glyph runs
+        let mut parley_run = None;
+        let mut cells = Vec::new().into_iter();
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let run = glyph_run.run();
+            let is_new_run = parley_run.replace(run.index()) != Some(run.index());
+            if is_new_run && is_vertical {
+                cells = run
+                    .visual_clusters()
+                    .flat_map(|cluster| {
+                        let source = cluster.source_char();
+                        cluster.glyphs().map(move |glyph| (glyph.advance, source))
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter();
+            }
+            if is_new_run && let Some(text) = extras.filter(|text| !text.emphasis_marks.is_empty())
+            {
+                let metrics = run.metrics();
+                let mut x = glyph_run.offset();
+                for cluster in run.visual_clusters() {
+                    let advance = cluster.advance();
+                    if let Some(mark) = text.emphasis_mark(&cluster) {
+                        let node_id = cluster.first_style().brush.id;
+                        line_entry(&mut split[part_of(node_id)], index, &line)
+                            .marks
+                            .push(EmphasisMark {
+                                mark,
+                                node_id,
+                                x,
+                                advance,
+                                baseline: glyph_run.baseline(),
+                                ascent: metrics.ascent,
+                                descent: metrics.descent,
+                            });
+                    }
+                    x += advance;
+                }
+            }
+            let part = part_of(glyph_run.style().brush.id);
+            last_part = Some(part);
+            let glyph_cells = if is_vertical {
+                cells.by_ref().take(glyph_run.glyphs().count()).collect()
+            } else {
+                Vec::new()
+            };
+            line_entry(&mut split[part], index, &line)
+                .runs
+                .push(TextRun {
+                    glyph_run,
+                    cells: glyph_cells,
+                });
+        }
+        if let Some(part) = last_part
+            && let Some(hyphen) = extras.and_then(|text| text.line_hyphen(&line))
+        {
+            line_entry(&mut split[part], index, &line).hyphen = Some(hyphen.glyph_id);
+        }
+    }
+    split
+}
+
+/// [`split_lines`] again, of lines already split. A `part_of` of `None` leaves a run out;
+/// parts are numbered from 0 in the order first asked for.
+pub(crate) fn split_again<'a>(
+    lines: &[LineText<'a>],
+    mut part_of: impl FnMut(NodeId) -> Option<usize>,
+) -> Vec<Vec<LineText<'a>>> {
+    fn grown<'l, 'a>(
+        split: &'l mut Vec<Vec<LineText<'a>>>,
+        part: usize,
+    ) -> &'l mut Vec<LineText<'a>> {
+        if split.len() <= part {
+            split.resize_with(part + 1, Vec::new);
+        }
+        &mut split[part]
+    }
+    let mut split = Vec::new();
+    for text in lines {
+        let mut last_part = None;
+        for run in &text.runs {
+            last_part = part_of(run.node_id());
+            if let Some(part) = last_part {
+                line_entry(grown(&mut split, part), text.index, &text.line)
+                    .runs
+                    .push(run.clone());
+            }
+        }
+        if let (Some(part), Some(hyphen)) = (last_part, text.hyphen) {
+            line_entry(grown(&mut split, part), text.index, &text.line).hyphen = Some(hyphen);
+        }
+        for mark in &text.marks {
+            if let Some(part) = part_of(mark.node_id) {
+                line_entry(grown(&mut split, part), text.index, &text.line)
+                    .marks
+                    .push(mark.clone());
+            }
+        }
+    }
+    split
+}
 
 /// Per-font-face cache of the OS/2 `usWinAscent / unitsPerEm` ratio, keyed by the font
 /// blob's unique id and face index. `None` is cached for fonts without a usable OS/2 or
@@ -238,8 +412,6 @@ struct LineDecoration {
     /// Geometry from the first run the box covers (fallback when it has no own text on
     /// this line, e.g. it only wraps differently-sized descendants).
     first: Option<DecorationRunGeometry>,
-    /// Ended by hidden text: the box's next visible run starts a new segment.
-    is_closed: bool,
 }
 
 /// The two times a line's decorations are painted: underlines and overlines go under
@@ -257,9 +429,10 @@ pub(crate) struct DrawTextContext {
     stack: Vec<DecorationStackEntry>,
     path_scratch: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
+    /// Where in `deco_boxes` each node's box still takes runs. Hidden text ends them all:
+    /// a box's next visible run then starts a new segment.
+    open_boxes: HashMap<NodeId, usize>,
     win_ascent_ratios: WinAscentCache,
-    /// The nodes whose runs draw; empty draws every run.
-    pub(crate) only_nodes: HashSet<NodeId>,
     /// What `text-overflow` leaves of each line.
     pub(crate) cuts: LineCuts,
     /// Text is being recorded as a `background-clip: text` mask.
@@ -593,9 +766,9 @@ pub(crate) fn platform_embolden(font_size: f32, scale: f64) -> kurbo::Vec2 {
 /// runs that inherit the root's, and its decoration spans the line.
 // The paint state is threaded through as plain arguments, as the callers hold it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stroke_text<'a>(
+pub(crate) fn stroke_text(
     scene: &mut impl PaintScene,
-    lines: impl Iterator<Item = (usize, Line<'a, TextBrush>)>,
+    lines: &[LineText<'_>],
     doc: &BaseDocument,
     line_transform: LineTransform<'_>,
     scale: f64,
@@ -612,8 +785,8 @@ pub(crate) fn stroke_text<'a>(
         stack,
         path_scratch,
         deco_boxes,
+        open_boxes,
         win_ascent_ratios,
-        only_nodes,
         cuts,
         is_mask,
     } = context;
@@ -628,14 +801,18 @@ pub(crate) fn stroke_text<'a>(
     // ancestor chain on every run, we cache each node's resolved values here and,
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
-    for (line_index, line) in lines {
-        let transform = line_transform(&line);
+    for text_line in lines {
+        let (line_index, line) = (text_line.index, &text_line.line);
+        let transform = line_transform(line);
         let cut = cuts.get(line_index);
         // Decorations accumulated for this line, keyed by decorating box, so each box is
         // painted once (spanning all its runs) using its own font — matching Firefox, which
         // draws one decoration per box rather than one stepped segment per differently-sized
         // run. Clearing preserves the allocation for the next line and inline context.
         deco_boxes.clear();
+        if !open_boxes.is_empty() {
+            open_boxes.clear();
+        }
         let is_first_line = line_index == 0;
         // The fictional `::first-line` box wraps all of line 1, inside the inline root.
         let mut first_line_box =
@@ -649,245 +826,220 @@ pub(crate) fn stroke_text<'a>(
                     max_x: f64::NEG_INFINITY,
                     own: None,
                     first: None,
-                    is_closed: false,
                 });
 
         // All the line's decorations are measured before any glyph draws over them
         for pass in [DecorationPass::UnderText, DecorationPass::OverText] {
-            // The run the last glyph run belonged to, and how many of its glyphs drew so far.
-            let mut run_glyphs: Option<(usize, usize)> = None;
-            for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                    // Only upright vertical text counts the glyphs of the runs it skips
-                    let is_skipped =
-                        !only_nodes.is_empty() && !only_nodes.contains(&glyph_run.style().brush.id);
-                    if is_skipped && vertical_flow.is_none() {
-                        continue;
+            for text_run in &text_line.runs {
+                let glyph_run = &text_run.glyph_run;
+                if !cut.overlaps(glyph_run.offset(), glyph_run.offset() + glyph_run.advance()) {
+                    continue;
+                }
+                let run = glyph_run.run();
+                let font = run.font();
+                let font_size = run.font_size();
+                let metrics = run.metrics();
+                let style = glyph_run.style();
+                let synthesis = run.synthesis();
+
+                let css_font_size = font_size as f64 / scale;
+
+                // Reconcile the stack with this run's ancestor path. Build the path
+                // (inline root -> run node), keep the shared prefix already on the stack,
+                // pop the rest, and resolve styles only for the newly-descended nodes.
+                path_scratch.clear();
+                let mut walk_id = Some(style.brush.id);
+                while let Some(node_id) = walk_id {
+                    path_scratch.push(node_id);
+                    if node_id == inline_root_id {
+                        break;
                     }
-                    let run = glyph_run.run();
-                    let glyph_count = glyph_run.glyphs().count();
-                    let glyph_start = match run_glyphs {
-                        Some((index, drawn)) if index == run.index() => drawn,
-                        _ => 0,
+                    walk_id = doc.get_node(node_id).and_then(|node| node.parent);
+                }
+                path_scratch.reverse();
+
+                let shared = stack
+                    .iter()
+                    .zip(path_scratch.iter())
+                    .take_while(|(entry, node_id)| entry.node_id == **node_id)
+                    .count();
+                stack.truncate(shared);
+                for &node_id in &path_scratch[shared..] {
+                    stack.push(resolve_decoration_entry(doc, node_id));
+                }
+
+                if stack.last().is_some_and(|entry| !entry.is_visible) {
+                    if !open_boxes.is_empty() {
+                        open_boxes.clear();
+                    }
+                    continue;
+                }
+
+                if pass == DecorationPass::OverText {
+                    // The glyph colour comes from the run's own node (the stack top): `color`
+                    // inherits, so the innermost inline element already carries the right value.
+                    let run_node = stack.last();
+                    let mut text_color = run_node.map(|e| e.text_color).unwrap_or(Color::BLACK);
+                    // A run that inherits the root's colour inherits the first line's on line 1.
+                    if let Some(color) = first_line_color.filter(|_| is_first_line)
+                        && stack
+                            .first()
+                            .is_some_and(|root| root.text_color == text_color)
+                    {
+                        text_color = color;
+                    }
+                    let paint = run_node.map(|e| e.paint).unwrap_or_default();
+                    let ink = if *is_mask {
+                        paint.mask_ink(scale)
+                    } else {
+                        paint.ink(text_color, scale)
                     };
-                    run_glyphs = Some((run.index(), glyph_start + glyph_count));
-                    if is_skipped {
-                        continue;
-                    }
-                    if !cut.overlaps(glyph_run.offset(), glyph_run.offset() + glyph_run.advance()) {
-                        continue;
-                    }
-                    let font = run.font();
-                    let font_size = run.font_size();
-                    let metrics = run.metrics();
-                    let style = glyph_run.style();
-                    let synthesis = run.synthesis();
+                    let may_synthesize_weight = run_node.is_none_or(|e| e.may_synthesize_weight);
+                    let may_synthesize_style = run_node.is_none_or(|e| e.may_synthesize_style);
 
-                    let css_font_size = font_size as f64 / scale;
+                    let glyph_xform = synthesis
+                        .skew()
+                        .filter(|_| may_synthesize_style)
+                        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
 
-                    // Reconcile the stack with this run's ancestor path. Build the path
-                    // (inline root -> run node), keep the shared prefix already on the stack,
-                    // pop the rest, and resolve styles only for the newly-descended nodes.
-                    path_scratch.clear();
-                    let mut walk_id = Some(style.brush.id);
-                    while let Some(node_id) = walk_id {
-                        path_scratch.push(node_id);
-                        if node_id == inline_root_id {
-                            break;
-                        }
-                        walk_id = doc.get_node(node_id).and_then(|node| node.parent);
-                    }
-                    path_scratch.reverse();
-
-                    let shared = stack
-                        .iter()
-                        .zip(path_scratch.iter())
-                        .take_while(|(entry, node_id)| entry.node_id == **node_id)
-                        .count();
-                    stack.truncate(shared);
-                    for &node_id in &path_scratch[shared..] {
-                        stack.push(resolve_decoration_entry(doc, node_id));
+                    let mut embolden = platform_embolden(font_size, scale);
+                    if synthesis.embolden() && may_synthesize_weight {
+                        let outset = synthetic_bold_outset(font_size as f64 / scale) * scale;
+                        embolden += kurbo::Vec2::new(outset, outset);
                     }
 
-                    if stack.last().is_some_and(|entry| !entry.is_visible) {
-                        deco_boxes.iter_mut().for_each(|acc| acc.is_closed = true);
-                        continue;
-                    }
-
-                    if pass == DecorationPass::OverText {
-                        // The glyph colour comes from the run's own node (the stack top): `color`
-                        // inherits, so the innermost inline element already carries the right value.
-                        let run_node = stack.last();
-                        let mut text_color = run_node.map(|e| e.text_color).unwrap_or(Color::BLACK);
-                        // A run that inherits the root's colour inherits the first line's on line 1.
-                        if let Some(color) = first_line_color.filter(|_| is_first_line)
-                            && stack
-                                .first()
-                                .is_some_and(|root| root.text_color == text_color)
-                        {
-                            text_color = color;
-                        }
-                        let paint = run_node.map(|e| e.paint).unwrap_or_default();
-                        let ink = if *is_mask {
-                            paint.mask_ink(scale)
-                        } else {
-                            paint.ink(text_color, scale)
-                        };
-                        let may_synthesize_weight =
-                            run_node.is_none_or(|e| e.may_synthesize_weight);
-                        let may_synthesize_style = run_node.is_none_or(|e| e.may_synthesize_style);
-
-                        let glyph_xform = synthesis
-                            .skew()
-                            .filter(|_| may_synthesize_style)
-                            .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
-
-                        let mut embolden = platform_embolden(font_size, scale);
-                        if synthesis.embolden() && may_synthesize_weight {
-                            let outset = synthetic_bold_outset(font_size as f64 / scale) * scale;
-                            embolden += kurbo::Vec2::new(outset, outset);
-                        }
-
-                        let upright_centres = vertical_flow.and_then(|flow| {
-                            let orientation = doc
-                                .get_node(style.brush.id)
-                                .and_then(|node| node.primary_styles())
-                                .map(|styles| styles.clone_text_orientation())?;
-                            let centres = crate::vertical_text::upright_cell_centres(
-                                &glyph_run,
-                                glyph_start,
-                                flow,
-                                orientation,
-                            );
-                            centres.iter().any(Option::is_some).then_some(centres)
-                        });
-                        let palette_font = doc
+                    let upright_centres = vertical_flow.and_then(|flow| {
+                        let orientation = doc
                             .get_node(style.brush.id)
                             .and_then(|node| node.primary_styles())
-                            .and_then(|styles| crate::font_palette::resolve(doc, &styles, font))
-                            .map(|palette| crate::font_palette::font_with_palette(font, palette));
-                        let glyph_font = palette_font.as_ref().unwrap_or(font);
-                        let to_glyph = |glyph: parley::Glyph| anyrender::Glyph {
-                            id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
-                        };
-                        match &upright_centres {
-                            None => ink.draw_glyphs(
-                                scene,
-                                glyph_font,
-                                font_size,
-                                run.normalized_coords(),
-                                embolden,
-                                transform,
-                                glyph_xform,
-                                glyph_run
-                                    .positioned_glyphs()
-                                    .filter(|glyph| cut.keeps(glyph.x, glyph.advance))
-                                    .map(to_glyph),
-                            ),
-                            // Sideways glyphs draw as one run; each upright glyph turns about its cell.
-                            Some(centres) => {
-                                let mut draw = |transform: Affine, glyphs: &[anyrender::Glyph]| {
-                                    ink.draw_glyphs(
-                                        scene,
-                                        glyph_font,
-                                        font_size,
-                                        run.normalized_coords(),
-                                        embolden,
-                                        transform,
-                                        glyph_xform,
-                                        glyphs.iter().copied(),
+                            .map(|styles| styles.clone_text_orientation())?;
+                        let centres = crate::vertical_text::upright_cell_centres(
+                            glyph_run,
+                            &text_run.cells,
+                            flow,
+                            orientation,
+                        );
+                        centres.iter().any(Option::is_some).then_some(centres)
+                    });
+                    let palette_font = doc
+                        .get_node(style.brush.id)
+                        .and_then(|node| node.primary_styles())
+                        .and_then(|styles| crate::font_palette::resolve(doc, &styles, font))
+                        .map(|palette| crate::font_palette::font_with_palette(font, palette));
+                    let glyph_font = palette_font.as_ref().unwrap_or(font);
+                    let to_glyph = |glyph: parley::Glyph| anyrender::Glyph {
+                        id: glyph.id as _,
+                        x: glyph.x,
+                        y: glyph.y,
+                    };
+                    match &upright_centres {
+                        None => ink.draw_glyphs(
+                            scene,
+                            glyph_font,
+                            font_size,
+                            run.normalized_coords(),
+                            embolden,
+                            transform,
+                            glyph_xform,
+                            glyph_run
+                                .positioned_glyphs()
+                                .filter(|glyph| cut.keeps(glyph.x, glyph.advance))
+                                .map(to_glyph),
+                        ),
+                        // Sideways glyphs draw as one run; each upright glyph turns about its cell.
+                        Some(centres) => {
+                            let mut draw = |transform: Affine, glyphs: &[anyrender::Glyph]| {
+                                ink.draw_glyphs(
+                                    scene,
+                                    glyph_font,
+                                    font_size,
+                                    run.normalized_coords(),
+                                    embolden,
+                                    transform,
+                                    glyph_xform,
+                                    glyphs.iter().copied(),
+                                );
+                            };
+                            let glyphs = glyph_run
+                                .positioned_glyphs()
+                                .zip(centres)
+                                .filter(|(glyph, _)| cut.keeps(glyph.x, glyph.advance));
+                            let sideways: SmallVec<[anyrender::Glyph; 64]> = glyphs
+                                .clone()
+                                .filter(|(_, centre)| centre.is_none())
+                                .map(|(glyph, _)| to_glyph(glyph))
+                                .collect();
+                            draw(transform, &sideways);
+                            for (glyph, centre) in glyphs {
+                                if let Some(centre) = centre {
+                                    draw(
+                                        crate::vertical_text::upright_glyph_transform(
+                                            transform, *centre,
+                                        ),
+                                        &[to_glyph(glyph)],
                                     );
-                                };
-                                let glyphs = glyph_run
-                                    .positioned_glyphs()
-                                    .zip(centres)
-                                    .filter(|(glyph, _)| cut.keeps(glyph.x, glyph.advance));
-                                let sideways: SmallVec<[anyrender::Glyph; 64]> = glyphs
-                                    .clone()
-                                    .filter(|(_, centre)| centre.is_none())
-                                    .map(|(glyph, _)| to_glyph(glyph))
-                                    .collect();
-                                draw(transform, &sideways);
-                                for (glyph, centre) in glyphs {
-                                    if let Some(centre) = centre {
-                                        draw(
-                                            crate::vertical_text::upright_glyph_transform(
-                                                transform, *centre,
-                                            ),
-                                            &[to_glyph(glyph)],
-                                        );
-                                    }
                                 }
                             }
                         }
+                    }
+                    continue;
+                }
+
+                // Accumulate this run's contribution to each decorating box on its ancestor
+                // path. The decoration is drawn once per box after the whole line has been
+                // walked (see `flush_line_decorations`), so mixed font sizes within a box
+                // produce a single straight line rather than one stepped segment per run.
+                let geometry = DecorationRunGeometry {
+                    baseline: glyph_run.baseline(),
+                    ascent: metrics.ascent,
+                    descent: metrics.descent,
+                    underline_offset: metrics.underline_offset,
+                    underline_size: metrics.underline_size,
+                    strikethrough_size: metrics.strikethrough_size,
+                    font: font.clone(),
+                    font_size,
+                    css_font_size,
+                };
+                let run_node_id = style.brush.id;
+                let run_x0 = glyph_run.offset();
+                let run_x1 = f64::from((run_x0 + glyph_run.advance()).min(cut.right));
+                let run_x0 = f64::from(run_x0.max(cut.left));
+
+                for entry in stack.iter() {
+                    if entry.decoration.is_none() {
                         continue;
                     }
-
-                    // Accumulate this run's contribution to each decorating box on its ancestor
-                    // path. The decoration is drawn once per box after the whole line has been
-                    // walked (see `flush_line_decorations`), so mixed font sizes within a box
-                    // produce a single straight line rather than one stepped segment per run.
-                    let geometry = DecorationRunGeometry {
-                        baseline: glyph_run.baseline(),
-                        ascent: metrics.ascent,
-                        descent: metrics.descent,
-                        underline_offset: metrics.underline_offset,
-                        underline_size: metrics.underline_size,
-                        strikethrough_size: metrics.strikethrough_size,
-                        font: font.clone(),
-                        font_size,
-                        css_font_size,
-                    };
-                    let run_node_id = style.brush.id;
-                    let run_x0 = glyph_run.offset();
-                    let run_x1 = f64::from((run_x0 + glyph_run.advance()).min(cut.right));
-                    let run_x0 = f64::from(run_x0.max(cut.left));
-
-                    for entry in stack.iter() {
-                        if entry.decoration.is_none() {
-                            continue;
-                        }
-                        let open = deco_boxes
-                            .iter()
-                            .position(|d| d.node_id == entry.node_id && !d.is_closed);
-                        let idx = match open {
-                            Some(idx) => idx,
-                            None => {
-                                deco_boxes.push(LineDecoration {
-                                    node_id: entry.node_id,
-                                    deco: entry.decoration.clone().unwrap(),
-                                    min_x: f64::INFINITY,
-                                    max_x: f64::NEG_INFINITY,
-                                    own: None,
-                                    first: None,
-                                    is_closed: false,
-                                });
-                                deco_boxes.len() - 1
-                            }
-                        };
-                        let acc = &mut deco_boxes[idx];
-                        acc.min_x = acc.min_x.min(run_x0);
-                        acc.max_x = acc.max_x.max(run_x1);
-                        if acc.first.is_none() {
-                            acc.first = Some(geometry.clone());
-                        }
-                        // A run whose innermost node is the box itself is the box's own text, so
-                        // its font is the one Firefox positions and sizes the decoration with.
-                        if entry.node_id == run_node_id {
-                            acc.own = Some(geometry.clone());
-                        }
+                    let idx = *open_boxes.entry(entry.node_id).or_insert_with(|| {
+                        deco_boxes.push(LineDecoration {
+                            node_id: entry.node_id,
+                            deco: entry.decoration.clone().unwrap(),
+                            min_x: f64::INFINITY,
+                            max_x: f64::NEG_INFINITY,
+                            own: None,
+                            first: None,
+                        });
+                        deco_boxes.len() - 1
+                    });
+                    let acc = &mut deco_boxes[idx];
+                    acc.min_x = acc.min_x.min(run_x0);
+                    acc.max_x = acc.max_x.max(run_x1);
+                    if acc.first.is_none() {
+                        acc.first = Some(geometry.clone());
                     }
-                    if let Some(acc) = &mut first_line_box {
-                        acc.min_x = acc.min_x.min(run_x0);
-                        acc.max_x = acc.max_x.max(run_x1);
-                        if acc.first.is_none() {
-                            acc.first = Some(geometry.clone());
-                        }
-                        if run_node_id == inline_root_id {
-                            acc.own = Some(geometry);
-                        }
+                    // A run whose innermost node is the box itself is the box's own text, so
+                    // its font is the one Firefox positions and sizes the decoration with.
+                    if entry.node_id == run_node_id {
+                        acc.own = Some(geometry.clone());
+                    }
+                }
+                if let Some(acc) = &mut first_line_box {
+                    acc.min_x = acc.min_x.min(run_x0);
+                    acc.max_x = acc.max_x.max(run_x1);
+                    if acc.first.is_none() {
+                        acc.first = Some(geometry.clone());
+                    }
+                    if run_node_id == inline_root_id {
+                        acc.own = Some(geometry);
                     }
                 }
             }

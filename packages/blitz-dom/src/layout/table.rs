@@ -18,9 +18,12 @@ use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
 use super::resolve_calc_value;
 use super::table_borders::CollapsedBorders;
 
-/// HTML's limit on `colspan`, and the most columns that spans can push a row to: taffy
-/// allocates rows times columns.
+/// HTML's limit on `colspan`, and the most columns a table's grid has
 const MAX_COLUMNS: u16 = 1000;
+/// Taffy has this many tracks on an axis and stacks every later one on the last
+const MAX_ROWS: u16 = 10_000;
+/// Rows times columns, which bounds the edge store and the tracks spans cover
+const MAX_SLOTS: usize = 1 << 20;
 
 pub struct TableTreeWrapper<'doc> {
     pub(crate) doc: &'doc mut BaseDocument,
@@ -40,6 +43,10 @@ pub struct TableContext {
     pub(crate) cell_insets: Vec<taffy::Rect<f32>>,
     /// The table's `display: table-caption` children, in tree order.
     pub captions: Vec<NodeId>,
+    /// The cells past the grid's bounds, stacked under it at its width in tree order.
+    pub overflow: Vec<NodeId>,
+    /// Whether the grid's bounds left out any row or cell.
+    pub truncated: bool,
     /// With captions, the table element's box stands for the table wrapper box and this
     /// is the table grid box within it, as the offset of its border box from the
     /// element's and its size.
@@ -156,11 +163,13 @@ pub(crate) fn build_table_context(
             &mut column_sizes,
         );
     }
-    place_cells(&mut cells, &rows, border_collapse);
+    let (row_count, overflow) = place_cells(&mut cells, &rows, border_collapse);
+    let truncated = !overflow.is_empty() || rows.len() > row_count;
+    rows.truncate(row_count);
     column_sizes.resize(col as usize, style_helpers::auto());
 
     style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
-    style.grid_template_rows = vec![style_helpers::auto(); row as usize];
+    style.grid_template_rows = vec![style_helpers::auto(); row_count];
 
     style.gap = match border_collapse {
         BorderCollapse::Separate => {
@@ -192,6 +201,7 @@ pub(crate) fn build_table_context(
         .iter()
         .map(|cell| cell.node_id)
         .chain(captions.iter().copied())
+        .chain(overflow.iter().copied())
         .collect();
 
     (
@@ -204,6 +214,8 @@ pub(crate) fn build_table_context(
             collapsed: None,
             cell_insets: Vec::new(),
             captions,
+            overflow,
+            truncated,
             grid_box: AtomicRefCell::new(None),
             sticky: AtomicRefCell::default(),
         },
@@ -271,7 +283,8 @@ pub(crate) fn collect_table_cells(
         }
         DisplayInside::TableRow => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            *row += 1;
+            // Every row past the bound shares one line, and none of them is laid out
+            *row = (*row).min(MAX_ROWS) + 1;
             *col = 0;
 
             rows.push(TableRow {
@@ -405,9 +418,15 @@ pub(crate) fn collect_table_cells(
     }
 }
 
-/// Clips each `rowspan` at the end of its row group, and records the column each cell
-/// takes: the first in its row with room for it.
-fn place_cells(cells: &mut [TableCell], rows: &[TableRow], border_collapse: BorderCollapse) {
+/// Clips each `rowspan` at the end of its row group, and gives each cell the column it
+/// takes: the first in its row with room for it. A cell which finds none within
+/// [`MAX_COLUMNS`], and every cell from the row at which the grid would pass its bounds,
+/// is moved out of `cells`. Returns the grid's row count and the cells moved out.
+fn place_cells(
+    cells: &mut Vec<TableCell>,
+    rows: &[TableRow],
+    border_collapse: BorderCollapse,
+) -> (usize, Vec<NodeId>) {
     let mut group_ends = vec![0; rows.len()];
     for index in (0..rows.len()).rev() {
         group_ends[index] = match rows.get(index + 1) {
@@ -415,21 +434,29 @@ fn place_cells(cells: &mut [TableCell], rows: &[TableRow], border_collapse: Bord
             _ => index + 1,
         };
     }
+    let max_columns = usize::from(MAX_COLUMNS);
+    // The rows a grid of `columns` may have
+    let capacity = |columns: usize| usize::from(MAX_ROWS).min(MAX_SLOTS / columns.max(1));
 
     // The first free row of each column
     let mut free_from: Vec<usize> = Vec::new();
     let mut current_row = None;
     // Every column before this one is taken in the current row
     let mut first_free = 0;
-    for cell in cells {
+    // The columns in use, and those in use above the current row
+    let (mut columns, mut columns_above) = (0, 0);
+    let mut cut_at = None;
+    for cell in cells.iter_mut() {
         let row = usize::from(cell.row);
-        if let Some(&end) = group_ends.get(row) {
-            cell.rowspan = cell.rowspan.min((end - row) as u16);
-            cell.style.grid_row.end = style_helpers::span(cell.rowspan);
-        }
         if current_row != Some(row) {
             current_row = Some(row);
             first_free = 0;
+            columns_above = columns;
+        }
+        // Stays for a cell which finds no column
+        cell.column = MAX_COLUMNS;
+        if let Some(&end) = group_ends.get(row) {
+            cell.rowspan = usize::from(cell.rowspan).min(end - row) as u16;
         }
         while free_from.get(first_free).is_some_and(|&from| from > row) {
             first_free += 1;
@@ -437,24 +464,54 @@ fn place_cells(cells: &mut [TableCell], rows: &[TableRow], border_collapse: Bord
 
         let width = usize::from(cell.colspan);
         let mut column = first_free;
-        while let Some(taken) = (column..(column + width).min(free_from.len()))
-            .rev()
-            .find(|&index| free_from[index] > row)
+        while column < max_columns
+            && let Some(taken) = (column..(column + width).min(free_from.len()))
+                .rev()
+                .find(|&index| free_from[index] > row)
         {
             column = taken + 1;
+        }
+        if column >= max_columns {
+            continue;
+        }
+        let width = width.min(max_columns - column);
+        columns = columns.max(column + width);
+        if row >= capacity(columns) {
+            cut_at = Some(row.min(capacity(columns_above)));
+            break;
         }
         if free_from.len() < column + width {
             free_from.resize(column + width, 0);
         }
         free_from[column..column + width].fill(row + usize::from(cell.rowspan));
-
-        cell.column = column.min(usize::from(u16::MAX - MAX_COLUMNS)) as u16;
-        // Taffy must agree with the columns the borders are resolved on
-        if border_collapse == BorderCollapse::Collapse {
-            cell.style.grid_column.start =
-                style_helpers::line(cell.column.min(i16::MAX as u16 - 1) as i16 + 1);
-        }
+        cell.colspan = width as u16;
+        cell.column = column as u16;
     }
+
+    let row_count = cut_at.unwrap_or_else(|| rows.len().min(capacity(columns)));
+    // Cells outside any row are in a table without rows too
+    let cell_rows = row_count.max(1);
+    let mut overflow = Vec::new();
+    cells.retain_mut(|cell| {
+        let row = usize::from(cell.row);
+        // Cells after the cut were never placed, and their rows are past it
+        if row >= cell_rows || cell.column >= MAX_COLUMNS {
+            overflow.push(cell.node_id);
+            return false;
+        }
+        cell.rowspan = usize::from(cell.rowspan).min(cell_rows - row) as u16;
+        cell.style.grid_row.end = style_helpers::span(cell.rowspan);
+        cell.style.grid_column.end = style_helpers::span(cell.colspan);
+        // Taffy must agree with the columns the borders are resolved on, and need not
+        // search for them. A cell outside any row is left for it to place
+        if border_collapse == BorderCollapse::Collapse
+            || cell.style.grid_row.start != style_helpers::line(0)
+        {
+            cell.style.grid_column.start = style_helpers::line(cell.column as i16 + 1);
+        }
+        true
+    });
+    (row_count, overflow)
 }
 
 pub struct RangeIter(Range<usize>);

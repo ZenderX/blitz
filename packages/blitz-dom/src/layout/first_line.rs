@@ -20,6 +20,7 @@ use parley::{StyleProperty, TextStyle, TreeBuilder, YieldData};
 use style::properties::ComputedValues;
 
 use super::construct::build_inline_layout_into;
+use super::inline::break_call_bound;
 use crate::node::{TextBrush, TextLayout};
 use crate::{BaseDocument, stylo_to_parley};
 
@@ -249,14 +250,19 @@ impl BaseDocument {
         line_max_advance: f32,
         line_indent: f32,
     ) -> Option<f32> {
+        let mut calls = 0..break_call_bound(inline_layout);
         let mut breaker = inline_layout.layout.break_lines();
         breaker
             .state_mut()
             .set_layout_max_advance(layout_max_advance);
         breaker.state_mut().set_line_max_advance(line_max_advance);
-        while let Some(yield_data) = breaker.break_next() {
+        let mut is_broken = false;
+        while let Some(yield_data) = calls.next().and_then(|_| breaker.break_next()) {
             match yield_data {
-                YieldData::LineBreak(_) => break,
+                YieldData::LineBreak(_) => {
+                    is_broken = true;
+                    break;
+                }
                 // As in the floats layout loop, a float takes its advance on the line.
                 #[cfg(feature = "floats")]
                 YieldData::InlineBoxBreak(data) => breaker
@@ -266,6 +272,11 @@ impl BaseDocument {
             }
         }
         let is_one_line = breaker.is_done();
+        // Past the bound there is no line 1 to cap: the block's layout is left to
+        // `inline.rs`, which puts it on lines without a width limit
+        if !is_broken && !is_one_line {
+            return None;
+        }
         breaker.finish();
         if is_one_line {
             return None;

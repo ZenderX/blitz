@@ -21,10 +21,6 @@ use super::writing_mode::{sides_from_flow, sides_to_flow};
 use crate::node::{LayoutFlow, SpecialElementData};
 use crate::{BaseDocument, NodeId};
 
-/// Grid slots beyond which edges are not resolved and boxes keep their own borders:
-/// the edge store grows with rows times columns, which a small document can make huge.
-const MAX_SLOTS: usize = 1 << 20;
-
 /// The border that won one grid edge segment. `width` is in CSS px and is zero for
 /// `none` and `hidden`.
 #[derive(Debug, Clone, Copy)]
@@ -239,7 +235,8 @@ fn resolve(
         .collect();
     columns.sort_unstable();
     columns.dedup();
-    if rows == 0 || columns.len() < 2 || (rows + 1).saturating_mul(columns.len()) > MAX_SLOTS {
+    // The edge store grows with rows times columns, which the table's grid bounds
+    if rows == 0 || columns.len() < 2 {
         return None;
     }
 
@@ -357,7 +354,6 @@ pub(crate) fn apply_collapsed_borders(doc: &mut BaseDocument, table_id: NodeId) 
         mirrored: direction == Direction::Rtl && !flow.is_vertical(),
     };
 
-    // Past the slot budget the boxes keep the borders the flush gave them
     let Some(borders) = resolve(doc, table_id, frame, &ctx) else {
         return;
     };

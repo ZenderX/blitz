@@ -1,11 +1,8 @@
 //! Glyphs an inline layout draws beside its text: the hyphen at the end of a line broken
 //! at a soft hyphen (css-text-3 §5.4) and `text-emphasis` marks (css-text-decor-3 §3).
 
-use std::collections::HashSet;
-use std::ops::Range;
-
 use anyrender::PaintScene;
-use blitz_dom::node::{TextBrush, TextLayout};
+use blitz_dom::node::TextBrush;
 use blitz_dom::util::ToColorColor as _;
 use blitz_dom::{BaseDocument, NodeId};
 use kurbo::Affine;
@@ -14,39 +11,30 @@ use style::values::computed::TextEmphasisPosition;
 
 use crate::color::{Color, ToColorColor as _};
 use crate::glyph_paint::{GlyphPaint, Ink, node_ink};
-use crate::text::{LineTransform, is_visible, platform_embolden};
+use crate::text::{LineText, LineTransform, is_visible, platform_embolden};
 use crate::text_overflow::LineCuts;
 
-/// Draw the hyphen of each line of `text_layout` that breaks at a soft hyphen, after the
-/// line's last glyph, in that run's font and its node's colour.
-#[allow(clippy::too_many_arguments)] // The state of the line pass being drawn
+/// Draw the hyphen of each of `lines` that breaks at a soft hyphen, after the line's last
+/// glyph, in that run's font and its node's colour.
 pub(crate) fn draw_line_hyphens(
     scene: &mut impl PaintScene,
-    text_layout: &TextLayout,
+    lines: &[LineText<'_>],
     doc: &BaseDocument,
     line_transform: LineTransform<'_>,
     scale: f64,
-    line_range: Range<usize>,
-    only_nodes: &HashSet<NodeId>,
     cuts: &LineCuts,
 ) {
-    for line_index in line_range {
-        let Some(line) = text_layout.layout.get(line_index) else {
+    for text in lines {
+        let (Some(hyphen), Some(last)) = (text.hyphen, text.runs.last()) else {
             continue;
         };
-        let transform = line_transform(&line);
-        let Some(hyphen) = text_layout.line_hyphen(&line) else {
-            continue;
-        };
-        let Some(glyph_run) = line.items().filter_map(glyph_run).last() else {
-            continue;
-        };
-        let node_id = glyph_run.style().brush.id;
-        if (!only_nodes.is_empty() && !only_nodes.contains(&node_id)) || !is_visible(doc, node_id) {
+        let node_id = last.node_id();
+        if !is_visible(doc, node_id) {
             continue;
         }
+        let glyph_run = &last.glyph_run;
         let x = glyph_run.offset() + glyph_run.advance();
-        if !cuts.get(line_index).keeps(x, 0.0) {
+        if !cuts.get(text.index).keeps(x, 0.0) {
             continue;
         }
         let run = glyph_run.run();
@@ -56,10 +44,10 @@ pub(crate) fn draw_line_hyphens(
             run.font_size(),
             run.normalized_coords(),
             platform_embolden(run.font_size(), scale),
-            transform,
+            line_transform(&text.line),
             None,
             std::iter::once(anyrender::Glyph {
-                id: hyphen.glyph_id,
+                id: hyphen,
                 x,
                 y: glyph_run.baseline(),
             }),
@@ -67,74 +55,47 @@ pub(crate) fn draw_line_hyphens(
     }
 }
 
-/// Draw each emphasis mark of `text_layout`, centred over (`over`) or under (`under`) its
-/// character just outside the run's ascent or descent, as Blink places it. The mark is
+/// Draw the emphasis marks of `lines`, centred over (`over`) or under (`under`) their
+/// characters just outside the run's ascent or descent, as Blink places them. A mark is
 /// filled with `text-emphasis-color` and stroked as its character is.
-#[allow(clippy::too_many_arguments)] // The state of the line pass being drawn
 pub(crate) fn draw_emphasis_marks(
     scene: &mut impl PaintScene,
-    text_layout: &TextLayout,
+    lines: &[LineText<'_>],
     doc: &BaseDocument,
     line_transform: LineTransform<'_>,
     scale: f64,
-    line_range: Range<usize>,
-    only_nodes: &HashSet<NodeId>,
     cuts: &LineCuts,
 ) {
-    if text_layout.emphasis_marks.is_empty() {
-        return;
-    }
     // The paint and side of the node the previous mark belonged to.
     let mut node_paint: Option<(NodeId, Ink, bool)> = None;
-    for line_index in line_range {
-        let Some(line) = text_layout.layout.get(line_index) else {
-            continue;
-        };
-        let transform = line_transform(&line);
-        let cut = cuts.get(line_index);
-        let mut drawn_run = None;
-        for glyph_run in line.items().filter_map(glyph_run) {
-            let run = glyph_run.run();
-            // Every glyph run of one run is walked at once, from the first's offset.
-            if drawn_run == Some(run.index()) {
+    for text in lines.iter().filter(|text| !text.marks.is_empty()) {
+        let transform = line_transform(&text.line);
+        let cut = cuts.get(text.index);
+        for placed in &text.marks {
+            let node_id = placed.node_id;
+            if !cut.keeps(placed.x, placed.advance) || !is_visible(doc, node_id) {
                 continue;
             }
-            drawn_run = Some(run.index());
-            let metrics = run.metrics();
-            let mut x = glyph_run.offset();
-            for cluster in run.visual_clusters() {
-                let advance = cluster.advance();
-                if let Some(mark) = text_layout
-                    .emphasis_mark(&cluster)
-                    .filter(|_| cut.keeps(x, advance))
-                {
-                    let node_id = cluster.first_style().brush.id;
-                    if (!only_nodes.is_empty() && !only_nodes.contains(&node_id))
-                        || !is_visible(doc, node_id)
-                    {
-                        x += advance;
-                        continue;
-                    }
-                    let (ink, is_under) = match node_paint {
-                        Some((id, ink, is_under)) if id == node_id => (ink, is_under),
-                        _ => {
-                            let (color, is_under) = emphasis_paint(doc, node_id);
-                            let ink = node_ink(doc, node_id, color, scale);
-                            node_paint = Some((node_id, ink, is_under));
-                            (ink, is_under)
-                        }
-                    };
-                    let (mark_ascent, mark_descent) = first_line_extent(mark);
-                    let baseline = if is_under {
-                        glyph_run.baseline() + metrics.descent + mark_ascent
-                    } else {
-                        glyph_run.baseline() - metrics.ascent - mark_descent
-                    };
-                    let origin = (x + (advance - mark.full_width()) / 2.0, baseline);
-                    draw_mark(scene, mark, ink, transform, scale, origin);
+            let (ink, is_under) = match node_paint {
+                Some((id, ink, is_under)) if id == node_id => (ink, is_under),
+                _ => {
+                    let (color, is_under) = emphasis_paint(doc, node_id);
+                    let ink = node_ink(doc, node_id, color, scale);
+                    node_paint = Some((node_id, ink, is_under));
+                    (ink, is_under)
                 }
-                x += advance;
-            }
+            };
+            let (mark_ascent, mark_descent) = first_line_extent(placed.mark);
+            let baseline = if is_under {
+                placed.baseline + placed.descent + mark_ascent
+            } else {
+                placed.baseline - placed.ascent - mark_descent
+            };
+            let origin = (
+                placed.x + (placed.advance - placed.mark.full_width()) / 2.0,
+                baseline,
+            );
+            draw_mark(scene, placed.mark, ink, transform, scale, origin);
         }
     }
 }

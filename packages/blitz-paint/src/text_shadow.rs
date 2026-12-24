@@ -1,20 +1,21 @@
 //! `text-shadow` (css-text-decor-3): the text of an inline layout, redrawn in each shadow's
 //! colour behind itself, blurred by a filter layer.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::iter::once;
 use std::sync::Arc;
 
 use anyrender::filters::{Filter, FilterEffect};
 use anyrender::recording::RenderCommand;
 use anyrender::{Paint, PaintScene, Scene};
-use blitz_dom::node::TextBrush;
 use blitz_dom::{BaseDocument, NodeId};
 use kurbo::{Affine, Point, Rect, Shape as _, Vec2};
-use parley::{Line, PositionedLayoutItem};
 use peniko::{Mix, Style};
 use style::properties::ComputedValues;
 
 use crate::color::{Color, ToColorColor as _};
+use crate::text::{LineText, split_again};
 
 /// Each shadow is a layer, so a list is cut off rather than growing without bound.
 const MAX_SHADOWS: usize = 32;
@@ -28,6 +29,29 @@ struct Shadow {
     offset: Vec2,
     std_dev: f64,
     color: Color,
+}
+
+// Offsets and deviations are finite, so equality is total
+impl Eq for Shadow {}
+
+impl Hash for Shadow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for length in [self.offset.x, self.offset.y, self.std_dev] {
+            length.to_bits().hash(state);
+        }
+        for component in self.color.components {
+            component.to_bits().hash(state);
+        }
+    }
+}
+
+/// `value` within `min..=max`, and 0 for no number; never `-0.0`, which hashes apart.
+fn finite(value: f64, min: f64, max: f64) -> f64 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(min, max) + 0.0
+    }
 }
 
 impl Shadow {
@@ -45,11 +69,11 @@ fn shadows(styles: &ComputedValues, scale: f64) -> impl Iterator<Item = Shadow> 
             .color
             .resolve_to_absolute(&styles.clone_color())
             .as_srgb_color();
-        let offset = |length: f32| (f64::from(length) * scale).clamp(-MAX_OFFSET, MAX_OFFSET);
+        let offset = |length: f32| finite(f64::from(length) * scale, -MAX_OFFSET, MAX_OFFSET);
         (color.components[3] > 0.0).then(|| Shadow {
             offset: Vec2::new(offset(shadow.horizontal.px()), offset(shadow.vertical.px())),
             // The blur radius is twice the standard deviation
-            std_dev: (f64::from(shadow.blur.px()) * scale / 2.0).min(MAX_STD_DEV),
+            std_dev: finite(f64::from(shadow.blur.px()) * scale / 2.0, 0.0, MAX_STD_DEV),
             color,
         })
     })
@@ -64,47 +88,40 @@ pub(crate) fn extent(styles: &ComputedValues, scale: f64) -> f64 {
 
 /// Draw the shadows of the text in `lines` under `transform`.
 ///
-/// `record` draws the text of the given nodes, relative to `transform`. It is not called
-/// when no node has a shadow, which leaves `scene` untouched.
+/// `record` draws the text of the lines it is given, relative to `transform`. It is not
+/// called when no node has a shadow, which leaves `scene` untouched.
 pub(crate) fn draw_text_shadows<'a>(
     scene: &mut impl PaintScene,
     doc: &BaseDocument,
-    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    lines: &[LineText<'a>],
     transform: Affine,
     scale: f64,
-    mut record: impl FnMut(&mut Scene, &[NodeId]),
+    mut record: impl FnMut(&mut Scene, &[LineText<'a>]),
 ) {
     // Nodes that resolve to the same list draw together, sharing its layers
-    let mut groups: Vec<(Vec<Shadow>, Vec<NodeId>)> = Vec::new();
-    let mut last_node = None;
-    for item in lines.flat_map(|line| line.items()) {
-        let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-            continue;
-        };
-        let node_id = glyph_run.style().brush.id;
-        if last_node.replace(node_id) == Some(node_id) {
-            continue;
-        }
-        let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
-            continue;
-        };
-        if styles.get_inherited_text().text_shadow.0.is_empty() {
-            continue;
-        }
-        let list: Vec<Shadow> = shadows(&styles, scale).collect();
-        if list.is_empty() {
-            continue;
-        }
-        match groups.iter_mut().find(|(other, _)| *other == list) {
-            Some((_, nodes)) if nodes.contains(&node_id) => {}
-            Some((_, nodes)) => nodes.push(node_id),
-            None => groups.push((list, vec![node_id])),
-        }
-    }
+    let mut lists: Vec<Vec<Shadow>> = Vec::new();
+    let mut group_of_list: HashMap<Vec<Shadow>, usize> = HashMap::new();
+    let mut group_of_node: HashMap<NodeId, Option<usize>> = HashMap::new();
+    let groups = split_again(lines, |node_id| {
+        *group_of_node.entry(node_id).or_insert_with(|| {
+            let styles = doc.get_node(node_id)?.primary_styles()?;
+            if styles.get_inherited_text().text_shadow.0.is_empty() {
+                return None;
+            }
+            let list: Vec<Shadow> = shadows(&styles, scale).collect();
+            if list.is_empty() {
+                return None;
+            }
+            Some(*group_of_list.entry(list).or_insert_with_key(|list| {
+                lists.push(list.clone());
+                lists.len() - 1
+            }))
+        })
+    });
 
-    for (list, nodes) in groups {
+    for (list, lines) in lists.into_iter().zip(groups) {
         let mut text = Scene::new();
-        record(&mut text, &nodes);
+        record(&mut text, &lines);
         let Some(bounds) = bounds(&text) else {
             continue;
         };

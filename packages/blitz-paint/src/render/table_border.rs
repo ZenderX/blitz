@@ -444,8 +444,10 @@ impl ElementCx<'_, '_> {
                 .and_then(|id| self.context.dom.get_node(id))
                 .and_then(|node| node.element_data())
                 .is_some_and(|element| {
+                    // Cells past the grid's bounds are ordered after it, and paint their own
                     matches!(&element.special_data,
-                        SpecialElementData::TableRoot(table) if table.collapsed.is_some())
+                        SpecialElementData::TableRoot(table) if table.collapsed.is_some()
+                            && (self.node.final_layout().order as usize) < table.cells.len())
                 })
     }
 

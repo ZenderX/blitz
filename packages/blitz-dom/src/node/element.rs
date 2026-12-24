@@ -8,7 +8,6 @@ use std::cell::Cell;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, PoisonError};
 use style::Atom;
 use style::author_styles::AuthorStyles;
 use style::parser::ParserContext;
@@ -32,7 +31,7 @@ use url::Url;
 use super::stylo_data::StyloData;
 #[cfg(feature = "svg")]
 use super::svg::SvgImageData;
-use super::{Attribute, Attributes};
+use super::{Attribute, Attributes, ImageSlices};
 use crate::Document;
 use crate::layout::table::TableContext;
 use crate::node::{LayoutFlow, TextBrush, TextInputData, TextLayout};
@@ -872,44 +871,6 @@ impl ImageResourceData {
             status: Status::Loading,
             image: ImageData::None,
         }
-    }
-}
-
-/// What a slice was made from: a source rectangle and a pixel size
-pub type SliceKey = ([u64; 4], [u32; 2]);
-
-type Slice = Option<(SliceKey, Blob<u8>)>;
-
-/// Parts of an image copied or rendered out for paint, one per nine-slice region, so
-/// that a renderer uploads each once and samples none of its neighbours.
-#[derive(Default)]
-pub struct ImageSlices(Mutex<[Slice; 9]>);
-
-impl ImageSlices {
-    /// The pixels of `region` (below 9), made by `make` when `key` differs from the
-    /// cached one.
-    pub fn get_or_insert_with(
-        &self,
-        region: usize,
-        key: SliceKey,
-        make: impl FnOnce() -> Option<Blob<u8>>,
-    ) -> Option<Blob<u8>> {
-        // A panic under the lock leaves whole entries behind, so poisoning means nothing
-        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = slots.get_mut(region)?;
-        match slot {
-            Some((cached, data)) if *cached == key => Some(data.clone()),
-            _ => {
-                let data = make()?;
-                *slot = Some((key, data.clone()));
-                Some(data)
-            }
-        }
-    }
-
-    /// Drop every part, as the image they were cut from has gone
-    pub(crate) fn clear(&mut self) {
-        *self.0.get_mut().unwrap_or_else(PoisonError::into_inner) = Default::default();
     }
 }
 

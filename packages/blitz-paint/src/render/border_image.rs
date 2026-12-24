@@ -7,7 +7,7 @@
 use anyrender::PaintScene;
 #[cfg(feature = "svg")]
 use blitz_dom::node::SvgImageData;
-use blitz_dom::node::{ImageData as LoadedImage, RasterImageData, Status};
+use blitz_dom::node::{ImageData as LoadedImage, RasterImageData, SliceKey, SliceSource, Status};
 use kurbo::{Affine, Insets, Rect, Size};
 use peniko::{Blob, Extend, Fill, ImageAlphaType, ImageData, ImageFormat};
 use style::properties::style_structs::Border;
@@ -18,6 +18,7 @@ use style::values::generics::length::GenericLengthOrNumber;
 use style::values::specified::border::BorderImageRepeatKeyword as Repeat;
 
 use crate::gradient::to_peniko_gradient;
+use crate::render::made_images::Kind;
 use crate::render::{ElementCx, to_image_quality};
 
 /// Device px no outset or width passes, so hostile values stay finite
@@ -309,14 +310,32 @@ fn svg_size(svg: &SvgImageData, area: Size) -> Size {
     }
 }
 
-/// The pixels of `image` inside `[x0, y0, x1, y1]`, which lies within it
-fn crop(image: &RasterImageData, [x0, y0, x1, y1]: [u32; 4]) -> Option<Blob<u8>> {
+/// The pixels of `image` inside `[x0, y0, x1, y1]`, which lies within it, at `size`:
+/// every pixel, or the nearest ones of a smaller copy
+fn crop(
+    image: &RasterImageData,
+    [x0, y0, x1, y1]: [u32; 4],
+    [width, height]: [u32; 2],
+) -> Option<Blob<u8>> {
     let pixels = image.data.data();
     let stride = image.width as usize * 4;
     let (from, to) = (x0 as usize * 4, x1 as usize * 4);
-    let mut out = Vec::with_capacity((to - from) * (y1 - y0) as usize);
-    for row in y0 as usize..y1 as usize {
-        out.extend_from_slice(pixels.get(row * stride + from..row * stride + to)?);
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    // The source pixel under the middle of pixel `at` of `count`
+    let nearest = |at: u32, count: u32, length: u32| {
+        ((u64::from(at) * 2 + 1) * u64::from(length) / (u64::from(count) * 2)) as usize
+    };
+    for row in 0..height {
+        let row = y0 as usize + nearest(row, height, y1 - y0);
+        let line = pixels.get(row * stride + from..row * stride + to)?;
+        if width == x1 - x0 {
+            out.extend_from_slice(line);
+        } else {
+            for column in 0..width {
+                let at = nearest(column, width, x1 - x0) * 4;
+                out.extend_from_slice(line.get(at..at + 4)?);
+            }
+        }
     }
     Some(Blob::new(std::sync::Arc::new(out)))
 }
@@ -346,7 +365,6 @@ impl ElementCx<'_, '_> {
     fn slice_brush(
         &self,
         source: &Source<'_>,
-        index: usize,
         region: &Region,
         image: Size,
     ) -> Option<(peniko::ImageBrush, Affine)> {
@@ -358,6 +376,7 @@ impl ElementCx<'_, '_> {
         ]
         .map(f64::to_bits);
         let slices = &self.element.border_image_slices;
+        let cache = self.context.dom.slice_cache();
         let (data, width, height, alpha_type, placement) = match source {
             Source::Gradient(_) => return None,
             Source::Raster(raster) => {
@@ -374,10 +393,28 @@ impl ElementCx<'_, '_> {
                 if width == 0 || height == 0 {
                     return None;
                 }
-                let key = (bits, [width, height]);
-                let data = slices.get_or_insert_with(index, key, || crop(raster, bounds))?;
-                let placement = Affine::translate((f64::from(x0), f64::from(y0)));
-                (data, width, height, ImageAlphaType::Alpha, placement)
+                let wanted = SliceKey {
+                    source: SliceSource::Image(raster.data.id()),
+                    part: [bits[0], bits[1], bits[2], bits[3], 0, 0],
+                    size: [width, height],
+                };
+                let size @ [made_width, made_height] =
+                    self.context.made_images.grant(wanted, Kind::Slice);
+                let key = SliceKey { size, ..wanted };
+                let data =
+                    slices.get_or_insert_with(cache, key, None, || crop(raster, bounds, size))?;
+                let placement = Affine::translate((f64::from(x0), f64::from(y0)))
+                    * Affine::scale_non_uniform(
+                        f64::from(width) / f64::from(made_width),
+                        f64::from(height) / f64::from(made_height),
+                    );
+                (
+                    data,
+                    made_width,
+                    made_height,
+                    ImageAlphaType::Alpha,
+                    placement,
+                )
             }
             #[cfg(feature = "svg")]
             Source::Svg(svg) => {
@@ -400,6 +437,21 @@ impl ElementCx<'_, '_> {
                 let shrink = (MAX_SVG_SLICE_AREA / (width * height)).sqrt().min(1.0);
                 let width = (width * shrink).floor().max(1.0) as u32;
                 let height = (height * shrink).floor().max(1.0) as u32;
+                // An SVG without a size of its own takes one from the box, which
+                // changes what a slice of it shows
+                let wanted = SliceKey {
+                    source: SliceSource::Tree(std::sync::Arc::as_ptr(&svg.tree) as usize),
+                    part: [
+                        bits[0],
+                        bits[1],
+                        bits[2],
+                        bits[3],
+                        image.width.to_bits(),
+                        image.height.to_bits(),
+                    ],
+                    size: [width, height],
+                };
+                let size @ [width, height] = self.context.made_images.grant(wanted, Kind::Slice);
                 let scale = (
                     f64::from(width) / from.width(),
                     f64::from(height) / from.height(),
@@ -424,7 +476,9 @@ impl ElementCx<'_, '_> {
                     .as_coeffs()
                     .map(|value| value as f32);
                 let transform = resvg::tiny_skia::Transform::from_row(a, b, c, d, e, f);
-                let data = slices.get_or_insert_with(index, (bits, [width, height]), || {
+                let key = SliceKey { size, ..wanted };
+                let source: std::sync::Arc<usvg::Tree> = std::sync::Arc::clone(&svg.tree);
+                let data = slices.get_or_insert_with(cache, key, Some(source), || {
                     crate::svg::rasterise(&svg.tree, transform, width, height)
                 })?;
                 let placement = Affine::translate((from.x0, from.y0))
@@ -563,7 +617,7 @@ impl ElementCx<'_, '_> {
             (repeat.0, repeat.1),
             unit,
         );
-        for (index, region) in regions.enumerate() {
+        for region in regions {
             if region.is_empty() {
                 continue;
             }
@@ -575,9 +629,7 @@ impl ElementCx<'_, '_> {
                     anyrender::PaintRef::Gradient(gradient),
                     *gradient_transform,
                 );
-            } else if let Some((brush, placement)) =
-                self.slice_brush(&source, index, &region, image)
-            {
+            } else if let Some((brush, placement)) = self.slice_brush(&source, &region, image) {
                 paint_region(
                     scene,
                     self.transform,
@@ -616,6 +668,23 @@ mod tests {
             [(10.0, 35.0), (55.0, 35.0)]
         );
         assert_eq!(along(Repeat::Space, 100.0, 101.0), []);
+    }
+
+    // Past a paint's cap a raster slice is a smaller copy of the same part
+    #[test]
+    fn a_smaller_crop_takes_the_nearest_pixels_of_its_part() {
+        // 6 by 2, each pixel numbered
+        let data: Vec<u8> = (0..12_u8).flat_map(|n| [n; 4]).collect();
+        let image = RasterImageData::new(6, 2, std::sync::Arc::new(data));
+        let numbers = |size| {
+            let crop = crop(&image, [2, 0, 6, 2], size).expect("inside");
+            crop.data()
+                .chunks(4)
+                .map(|pixel| pixel[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers([4, 2]), [2, 3, 4, 5, 8, 9, 10, 11]);
+        assert_eq!(numbers([2, 1]), [9, 11]);
     }
 
     #[test]
